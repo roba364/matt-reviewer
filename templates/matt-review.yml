@@ -3,6 +3,9 @@ name: Matt PR Review
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
+  # A reply in a review thread (a fix explained or a finding declined) re-runs the review of the same head.
+  pull_request_review_comment:
+    types: [created]
 
 jobs:
   review:
@@ -10,7 +13,9 @@ jobs:
     if: >-
       github.event.pull_request.draft == false
       && github.event.pull_request.head.repo.full_name == github.repository
-      && (github.event.action != 'edited' || github.event.changes.base != null)
+      && (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null)
+      && (github.event_name != 'pull_request_review_comment'
+          || (github.event.comment.in_reply_to_id && github.event.comment.user.type != 'Bot'))
     # One review per PR at a time; a newer push waits and then reviews the latest head.
     concurrency:
       group: matt-review-${{ github.event.pull_request.number }}
@@ -20,6 +25,9 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Replies come in bursts: wait so one run sees all of them.
+      - if: github.event_name == 'pull_request_review_comment'
+        run: sleep 90
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
