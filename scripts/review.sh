@@ -112,7 +112,8 @@ if [ -n "$key" ] && ! bb orchestrator task show "$key" >"$run/spec.txt" 2>"$run/
   rm -f "$run/spec.txt"
 fi
 
-python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --repo "$repo" --pr "$pr" \
+merge_base=$(git merge-base "origin/$base" "$head")
+python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --base-ref "$merge_base" --repo "$repo" --pr "$pr" \
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
   "${same_head[@]}" --out "$run/request.json"
 
