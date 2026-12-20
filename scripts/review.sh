@@ -1,0 +1,127 @@
+#!/bin/bash
+# Matt code review of one pull request, posted by the GitHub App codex-reviewer.
+# Usage: review.sh <owner/repo> <pr number> <head sha> <base branch>
+# Runs in a checkout of the repository (the action's workflow on a self-hosted runner).
+# Runner-side config in $MATT_REVIEWER_HOME (default ~/.codex-review):
+#   app.env (APP_ID, APP_SLUG), app-key.pem (0600), bb-thread (id of the BB thread that hosts the review runs).
+set -euo pipefail
+
+repo=$1 pr=$2 head=$3 base=$4
+here=$(cd "$(dirname "$0")" && pwd)
+conf=${MATT_REVIEWER_HOME:-$HOME/.codex-review}
+conf=${conf/#\~/$HOME}
+status_context=codex-review
+matt="$HOME/Desktop/dev/bb-plugin-matt-pocock-canonical/scripts/code_review.py"
+umask 077
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# shellcheck source=/dev/null
+. "$conf/app.env" # APP_ID, APP_SLUG; the private key is app-key.pem (0600) next to it
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+# Installation token of the app for this repository, valid for one hour.
+app_token() {
+  local now header payload unsigned jwt installation
+  now=$(date +%s)
+  header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+  payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$APP_ID" | b64url)
+  unsigned="$header.$payload"
+  jwt="$unsigned.$(printf '%s' "$unsigned" | openssl dgst -sha256 -sign "$conf/app-key.pem" | b64url)"
+  installation=$(curl -fsS -H "Authorization: Bearer $jwt" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$repo/installation" | jq -r .id)
+  curl -fsS -X POST -H "Authorization: Bearer $jwt" -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/app/installations/$installation/access_tokens" | jq -r .token
+}
+
+GH_TOKEN=$(app_token)
+export GH_TOKEN GH_PROMPT_DISABLED=1 GH_PAGER=cat
+
+status() { # state description
+  gh api -X POST "repos/$repo/statuses/$head" -f state="$1" -f context="$status_context" \
+    -f description="$2" >/dev/null
+}
+review() { # json file
+  gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$1" >/dev/null
+}
+
+status pending "Matt review проверяет PR"
+trap 'status error "Сбой ревью, см. лог workflow Matt PR Review" || true' ERR
+
+# Graph Studio starts a run only under a parent thread; the review runs are hosted by one idle BB thread.
+BB_THREAD_ID=$(tr -d '[:space:]' <"$conf/bb-thread")
+export BB_THREAD_ID
+
+# Permanent run directory: request, runner log, review.json and the posted payload stay for audit.
+run="$conf/runs/${repo//\//_}-$pr-$head"
+[ -e "$run" ] && mv "$run" "$run.prev-$(date +%s)"
+mkdir -p "$run"
+wt="$run/worktree"
+cleanup() { git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; }
+trap cleanup EXIT
+
+# Non-interactive fetch with the app token (git would wait for a password otherwise).
+fetch() { GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch -q origin "$@"; }
+fetch "$base" "$head" 2>/dev/null || fetch "$base"
+
+if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
+  jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "**Matt review:** изменений в коде нет."}' >"$run/payload.json"
+  review "$run/payload.json"
+  status success "Замечаний нет"
+  exit 0
+fi
+
+# Tracked-clean worktree pinned to the PR head.
+git worktree add --detach -q "$wt" "$head"
+
+# A repeat round: findings the app left before and the commit they were made on.
+app_login="${APP_SLUG}[bot]"
+last=$(gh api "repos/$repo/pulls/$pr/reviews?per_page=100" |
+  jq -r --arg me "$app_login" '[.[] | select(.user.login == $me and .commit_id != null)] | last | .commit_id // empty')
+if [ -n "$last" ] && [ "$last" != "$head" ] && git merge-base --is-ancestor "$last" "$head" 2>/dev/null; then
+  gh api "repos/$repo/pulls/$pr/comments?per_page=100" |
+    jq -r --arg me "$app_login" '.[] | select(.user.login == $me) | "- `\(.path):\(.line // .original_line)` — \(.body | split("\n")[0])"' >"$run/previous.md"
+else
+  last=""
+fi
+
+# Spec: the orchestrator task named by the branch or the PR body; none means a -nospec review.
+gh pr view "$pr" -R "$repo" --json headRefName,body >"$run/pr.json"
+key=$(python3 -c 'import json,sys; sys.path.insert(0, sys.argv[1]); import matt_review as m
+pr = json.load(open(sys.argv[2])); print(m.task_key(pr["headRefName"], pr["body"]) or "")' "$here" "$run/pr.json")
+if [ -n "$key" ] && ! bb orchestrator task show "$key" >"$run/spec.txt" 2>"$run/spec.err"; then
+  rm -f "$run/spec.txt"
+fi
+
+python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --repo "$repo" --pr "$pr" \
+  --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
+  --out "$run/request.json"
+
+python3 "$matt" --request-file "$run/request.json" --output-dir "$run" \
+  --capacity-wait-seconds 600 >"$run/runner.log" 2>&1 || true
+if [ ! -f "$run/review.json" ]; then
+  status error "Matt review не выдал отчёт: $(tail -c 100 "$run/runner.log" | tr '\n' ' ')"
+  exit 1
+fi
+
+read -r outcome count reason < <(python3 "$here/matt_review.py" publish --report "$run/review.json" \
+  --head "$head" --out "$run/payload.json")
+case "$outcome" in
+  approve)
+    review "$run/payload.json"
+    status success "Замечаний нет"
+    ;;
+  changes)
+    # GitHub refuses inline comments on lines outside the diff; then all findings go to the body.
+    if ! review "$run/payload.json" 2>"$run/post.err"; then
+      python3 "$here/matt_review.py" publish --report "$run/review.json" --head "$head" \
+        --out "$run/payload.json" --body-only >/dev/null
+      review "$run/payload.json"
+    fi
+    status failure "Замечаний: $count"
+    ;;
+  *)
+    status error "Ревью не завершено: ${reason:0:120}"
+    exit 1
+    ;;
+esac

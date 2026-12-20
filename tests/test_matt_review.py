@@ -1,0 +1,137 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import matt_review as mr  # noqa: E402
+
+RU = {'path': 'a.sh', 'line': 3, 'severity': 'high', 'title': 'Падает на пробеле',
+      'problem': 'Путь с пробелом режется.', 'why_it_matters': 'Ссылка считается битой.',
+      'fix_guidance': 'Взять путь в кавычки.', 'evidence': ['a.sh:3']}
+
+
+def report(status='complete', standards=None, spec=None):
+    axes = {'standards': {'axis': 'standards', 'status': 'complete', 'summary': 'Проверено.',
+                          'findings': standards or []}}
+    axes['spec'] = spec if spec is not None else {'status': 'skipped', 'reason': 'No spec provided.'}
+    return {'status': status, 'axes': axes, 'errors': [] if status == 'complete' else ['standards: boom']}
+
+
+class TaskKey(unittest.TestCase):
+    def test_from_orchestrator_branch(self):
+        self.assertEqual(mr.task_key('bb/orch-joop-2-env_5n3b2m56cm', ''), 'JOOP-2')
+        self.assertEqual(mr.task_key('bb/orch-or11-8-env_3pqfbzvm9s', ''), 'OR11-8')
+
+    def test_from_body_when_branch_has_none(self):
+        self.assertEqual(mr.task_key('feature/x', 'Задача: CAGE3-6\n'), 'CAGE3-6')
+
+    def test_none(self):
+        self.assertIsNone(mr.task_key('feature/x', 'без задачи'))
+
+
+class Standards(unittest.TestCase):
+    def test_reads_existing_nonempty_files_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'CLAUDE.md').write_text('claude rules')
+            Path(d, 'AGENTS.md').write_text('agent rules')
+            Path(d, 'CONTRIBUTING.md').write_text('  \n')
+            self.assertEqual(mr.read_standards(d), [
+                {'source': 'AGENTS.md', 'content': 'agent rules'},
+                {'source': 'CLAUDE.md', 'content': 'claude rules'}])
+
+
+class Request(unittest.TestCase):
+    def test_spec_and_fields(self):
+        req = mr.build_request('/wt', 'main', 'roba364/joop', 7, 'JOOP-2', 'Описание задачи',
+                               [{'source': 'AGENTS.md', 'content': 'x'}], '', None)
+        self.assertEqual(req['cwd'], '/wt')
+        self.assertEqual(req['base_ref'], 'origin/main')
+        self.assertEqual(req['upstream_base'], 'origin/main')
+        self.assertEqual(req['spec'], {'source': 'orchestrator task JOOP-2', 'content': 'Описание задачи'})
+        self.assertEqual(req['standards'], [{'source': 'AGENTS.md', 'content': 'x'}])
+        self.assertIn('на русском', req['task'])
+        self.assertNotIn('model', req)
+
+    def test_no_spec_is_null(self):
+        req = mr.build_request('/wt', 'main', 'r/x', 1, None, '', [], '', None)
+        self.assertIsNone(req['spec'])
+
+    def test_repeat_round_adds_previous_findings(self):
+        req = mr.build_request('/wt', 'main', 'r/x', 1, None, '', [], '- `a.sh:3` — старое', 'abc123')
+        self.assertIn('abc123', req['task'])
+        self.assertIn('старое', req['task'])
+
+
+class Decide(unittest.TestCase):
+    def test_no_findings_approves(self):
+        d = mr.decide(report(), 'h1')
+        self.assertEqual(d['outcome'], 'approve')
+        self.assertEqual(d['payload']['event'], 'APPROVE')
+        self.assertEqual(d['payload']['commit_id'], 'h1')
+
+    def test_findings_request_changes_with_inline_comments(self):
+        spec = {'axis': 'spec', 'status': 'complete', 'summary': 'Есть пробел.', 'findings': [dict(RU, line=9)]}
+        d = mr.decide(report(standards=[RU], spec=spec), 'h1')
+        self.assertEqual(d['outcome'], 'changes')
+        self.assertEqual(d['count'], 2)
+        p = d['payload']
+        self.assertEqual(p['event'], 'REQUEST_CHANGES')
+        self.assertEqual([(c['path'], c['line'], c['side']) for c in p['comments']], [('a.sh', 3, 'RIGHT'), ('a.sh', 9, 'RIGHT')])
+        body = p['comments'][0]['body']
+        for part in ('Падает на пробеле', 'Путь с пробелом режется.', 'Ссылка считается битой.', 'Взять путь в кавычки.'):
+            self.assertIn(part, body)
+        self.assertLess(body.index('Проблема'), body.index('Последствия'))
+        self.assertLess(body.index('Последствия'), body.index('Исправление'))
+
+    def test_body_fallback_lists_findings_without_comments(self):
+        d = mr.decide(report(standards=[RU]), 'h1', inline=False)
+        self.assertNotIn('comments', d['payload'])
+        self.assertIn('a.sh:3', d['payload']['body'])
+        self.assertIn('Взять путь в кавычки.', d['payload']['body'])
+
+    def test_blocked_report_is_not_published(self):
+        d = mr.decide(report(status='blocked'), 'h1')
+        self.assertEqual(d['outcome'], 'blocked')
+        self.assertIsNone(d['payload'])
+        self.assertIn('boom', d['reason'])
+
+    def test_english_finding_blocks(self):
+        en = dict(RU, title='Breaks on space', problem='Path is cut.', why_it_matters='Link is broken.',
+                  fix_guidance='Quote it.')
+        d = mr.decide(report(standards=[en]), 'h1')
+        self.assertEqual(d['outcome'], 'blocked')
+        self.assertIn('русск', d['reason'])
+
+
+class Cli(unittest.TestCase):
+    def test_publish_cli_writes_payload_and_prints_outcome(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'review.json').write_text(json.dumps(report(standards=[RU])))
+            out = Path(d, 'payload.json')
+            res = subprocess.run([sys.executable, mr.__file__, 'publish', '--report', str(Path(d, 'review.json')),
+                                  '--head', 'h1', '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.split()[:2], ['changes', '1'])
+            self.assertEqual(json.loads(out.read_text())['event'], 'REQUEST_CHANGES')
+
+    def test_request_cli(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, 'AGENTS.md').write_text('rules')
+            spec = Path(d, 'spec.txt')
+            spec.write_text('Задача')
+            out = Path(d, 'req.json')
+            res = subprocess.run([sys.executable, mr.__file__, 'request', '--cwd', d, '--base', 'main',
+                                  '--repo', 'r/x', '--pr', '3', '--key', 'JOOP-2', '--spec-file', str(spec),
+                                  '--out', str(out)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            req = json.loads(out.read_text())
+            self.assertEqual(req['spec']['content'], 'Задача')
+            self.assertEqual(req['standards'][0]['source'], 'AGENTS.md')
+
+
+if __name__ == '__main__':
+    unittest.main()

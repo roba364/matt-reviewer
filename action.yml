@@ -1,0 +1,21 @@
+name: Matt Pocock PR Review
+description: Matt Pocock code review (BB Graph Studio) of a pull request on a self-hosted runner, posted by the codex-reviewer GitHub App.
+
+inputs:
+  config-dir:
+    description: Directory on the runner with app.env, app-key.pem and bb-thread.
+    required: false
+    default: ~/.codex-review
+
+runs:
+  using: composite
+  steps:
+    - name: Matt review
+      shell: bash
+      env:
+        MATT_REVIEWER_HOME: ${{ inputs.config-dir }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+      run: '"$GITHUB_ACTION_PATH/scripts/review.sh" "$REPO" "$PR" "$HEAD_SHA" "$BASE_REF"'

@@ -1,0 +1,24 @@
+name: Matt PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+jobs:
+  review:
+    # Self-hosted runner: never run a fork's code on it.
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    # One review per PR at a time; a newer push waits and then reviews the latest head.
+    concurrency:
+      group: matt-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: [self-hosted, matt-review]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: roba364/matt-reviewer@main

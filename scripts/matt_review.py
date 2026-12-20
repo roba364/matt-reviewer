@@ -1,0 +1,144 @@
+"""Request builder and deterministic publisher for the Matt code review of a pull request.
+
+request: writes the code_review.py request JSON for a PR head.
+publish: reads code_review.py's review.json and writes the GitHub review payload;
+prints "<approve|changes|blocked> <findings> <reason>".
+"""
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+STANDARD_FILES = ('AGENTS.md', 'CLAUDE.md', 'CODING_STANDARDS.md', 'CONTRIBUTING.md')
+AXES = (('standards', 'Стандарты'), ('spec', 'Спецификация'))
+SEVERITY = {'critical': 'P0', 'high': 'P1', 'medium': 'P2', 'low': 'P3'}
+_CYRILLIC = re.compile('[А-Яа-яЁё]')
+
+
+def task_key(branch, body):
+    match = re.search(r'(?:^|/)orch-([a-z][a-z0-9]*-\d+)-', branch or '')
+    if match:
+        return match.group(1).upper()
+    match = re.search(r'\b([A-Z][A-Z0-9]+-\d+)\b', body or '')
+    return match.group(1) if match else None
+
+
+def read_standards(cwd):
+    result = []
+    for name in STANDARD_FILES:
+        path = Path(cwd, name)
+        if path.is_file():
+            content = path.read_text(encoding='utf-8')
+            if content.strip():
+                result.append({'source': name, 'content': content})
+    return result
+
+
+def brief(repo, pr, key, previous, last):
+    lines = [f'Ревью pull request {repo}#{pr}' + (f' по задаче {key}.' if key else '.'),
+             'Пиши summary и все текстовые поля находок (title, problem, why_it_matters, fix_guidance) '
+             'на русском языке; пути, идентификаторы и код оставляй как есть.',
+             'Каждая находка будет inline-комментарием в PR: problem — что не так, why_it_matters — '
+             'последствия, fix_guidance — как исправить.']
+    if last:
+        lines += ['', f'Это повторный раунд: прошлое ревью было на коммите {last}. Проверь изменения '
+                  f'{last}..HEAD и пути, которые они затрагивают, а не весь PR заново, и перепроверь '
+                  'каждую находку прошлых раундов по коду на HEAD.',
+                  '', 'Находки прошлых раундов:', previous.strip() or '(нет)']
+    return '\n'.join(lines)
+
+
+def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last):
+    spec = ({'source': f'orchestrator task {key}', 'content': spec_text}
+            if key and spec_text and spec_text.strip() else None)
+    return {'cwd': cwd, 'base_ref': f'origin/{base}', 'upstream_base': f'origin/{base}',
+            'spec': spec, 'standards': standards, 'task': brief(repo, pr, key, previous, last)}
+
+
+def _findings(report):
+    result = []
+    for axis, label in AXES:
+        data = report.get('axes', {}).get(axis) or {}
+        if data.get('status') == 'complete':
+            result += [(label, f) for f in data.get('findings') or []]
+    return result
+
+
+def comment_body(label, f):
+    evidence = ', '.join(f'`{e}`' for e in f.get('evidence') or [])
+    return (f"**{SEVERITY.get(f['severity'], f['severity'])} · {label}: {f['title']}**\n\n"
+            f"**Проблема.** {f['problem']}\n\n"
+            f"**Последствия.** {f['why_it_matters']}\n\n"
+            f"**Исправление.** {f['fix_guidance']}"
+            + (f'\n\nОснование: {evidence}' if evidence else ''))
+
+
+def _summary(report):
+    parts = []
+    for axis, label in AXES:
+        data = report.get('axes', {}).get(axis) or {}
+        if data.get('status') == 'complete' and data.get('summary'):
+            parts.append(f"**{label}.** {data['summary']}")
+    return '\n\n'.join(parts)
+
+
+def decide(report, head, inline=True):
+    if report.get('status') != 'complete':
+        reason = '; '.join(report.get('errors') or []) or f"статус ревью {report.get('status')}"
+        return {'outcome': 'blocked', 'count': 0, 'payload': None, 'reason': reason}
+    found = _findings(report)
+    english = [f for _, f in found
+               if not _CYRILLIC.search(' '.join(str(f.get(k, '')) for k in ('title', 'problem', 'fix_guidance')))]
+    if english:
+        return {'outcome': 'blocked', 'count': len(found), 'payload': None,
+                'reason': f'находки не на русском: {len(english)} из {len(found)}'}
+    summary = _summary(report)
+    if not found:
+        return {'outcome': 'approve', 'count': 0, 'reason': '',
+                'payload': {'commit_id': head, 'event': 'APPROVE',
+                            'body': '**Matt review: замечаний нет.**' + (f'\n\n{summary}' if summary else '')}}
+    body = f'**Matt review: замечаний — {len(found)}.** Merge заблокирован до исправления.' + (
+        f'\n\n{summary}' if summary else '')
+    payload = {'commit_id': head, 'event': 'REQUEST_CHANGES', 'body': body}
+    if inline:
+        payload['comments'] = [{'path': f['path'], 'line': f['line'], 'side': 'RIGHT', 'body': comment_body(label, f)}
+                               for label, f in found]
+    else:
+        payload['body'] += '\n\n' + '\n\n---\n\n'.join(
+            f"`{f['path']}:{f['line']}`\n\n{comment_body(label, f)}" for label, f in found)
+    return {'outcome': 'changes', 'count': len(found), 'payload': payload, 'reason': ''}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    req = sub.add_parser('request')
+    for name in ('--cwd', '--base', '--repo', '--pr', '--out'):
+        req.add_argument(name, required=True)
+    req.add_argument('--key')
+    req.add_argument('--spec-file')
+    req.add_argument('--previous-file')
+    req.add_argument('--last')
+    pub = sub.add_parser('publish')
+    for name in ('--report', '--head', '--out'):
+        pub.add_argument(name, required=True)
+    pub.add_argument('--body-only', action='store_true')
+    args = parser.parse_args(argv)
+    if args.cmd == 'request':
+        read = lambda p: Path(p).read_text(encoding='utf-8') if p and Path(p).is_file() else ''
+        request = build_request(args.cwd, args.base, args.repo, args.pr, args.key or None,
+                                read(args.spec_file), read_standards(args.cwd), read(args.previous_file),
+                                args.last or None)
+        Path(args.out).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding='utf-8')
+        return 0
+    report = json.loads(Path(args.report).read_text(encoding='utf-8'))
+    decision = decide(report, args.head, inline=not args.body_only)
+    if decision['payload'] is not None:
+        Path(args.out).write_text(json.dumps(decision['payload'], ensure_ascii=False), encoding='utf-8')
+    print(decision['outcome'], decision['count'], decision['reason'].replace('\n', ' ')[:120])
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
