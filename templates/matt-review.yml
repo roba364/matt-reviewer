@@ -2,12 +2,15 @@ name: Matt PR Review
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 jobs:
   review:
-    # Self-hosted runner: never run a fork's code on it.
-    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    # Self-hosted runner: never run a fork's code on it. An edit matters only when it changes the base branch.
+    if: >-
+      github.event.pull_request.draft == false
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'edited' || github.event.changes.base != null)
     # One review per PR at a time; a newer push waits and then reviews the latest head.
     concurrency:
       group: matt-review-${{ github.event.pull_request.number }}
