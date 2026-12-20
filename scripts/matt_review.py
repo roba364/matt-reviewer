@@ -84,10 +84,11 @@ def brief(repo, pr, key, previous, last, same_head=False):
     return '\n'.join(lines)
 
 
-def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last, same_head=False):
+def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last, same_head=False, base_ref=None):
     spec = ({'source': f'orchestrator task {key}', 'content': spec_text}
             if key and spec_text and spec_text.strip() else None)
-    return {'cwd': cwd, 'base_ref': f'origin/{base}', 'upstream_base': f'origin/{base}',
+    # base_ref: the PR's merge base with its base branch, so a base that moved on does not block the review.
+    return {'cwd': cwd, 'base_ref': base_ref or f'origin/{base}', 'upstream_base': f'origin/{base}',
             'spec': spec, 'standards': standards, 'task': brief(repo, pr, key, previous, last, same_head)}
 
 
@@ -156,6 +157,7 @@ def main(argv=None):
     req.add_argument('--previous-file')
     req.add_argument('--last')
     req.add_argument('--same-head', action='store_true')
+    req.add_argument('--base-ref')
     prev = sub.add_parser('previous')
     for name in ('--comments', '--reviews', '--app', '--head', '--out'):
         prev.add_argument(name, required=True)
@@ -168,7 +170,7 @@ def main(argv=None):
         read = lambda p: Path(p).read_text(encoding='utf-8') if p and Path(p).is_file() else ''
         request = build_request(args.cwd, args.base, args.repo, args.pr, args.key or None,
                                 read(args.spec_file), read_standards(args.cwd), read(args.previous_file),
-                                args.last or None, args.same_head)
+                                args.last or None, args.same_head, args.base_ref or None)
         Path(args.out).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding='utf-8')
         return 0
     if args.cmd == 'previous':

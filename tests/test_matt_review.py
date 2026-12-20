@@ -56,6 +56,11 @@ class Request(unittest.TestCase):
         self.assertIn('на русском', req['task'])
         self.assertNotIn('model', req)
 
+    def test_base_ref_is_the_merge_base_when_given(self):
+        req = mr.build_request('/wt', 'main', 'r/x', 1, None, '', [], '', None, base_ref='abc123')
+        self.assertEqual(req['base_ref'], 'abc123')
+        self.assertEqual(req['upstream_base'], 'origin/main')
+
     def test_no_spec_is_null(self):
         req = mr.build_request('/wt', 'main', 'r/x', 1, None, '', [], '', None)
         self.assertIsNone(req['spec'])
