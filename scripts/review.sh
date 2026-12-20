@@ -104,6 +104,13 @@ if [ ! -f "$run/review.json" ]; then
   exit 1
 fi
 
+# A run that finished after a newer push must not publish a review of the old head.
+current=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
+if [ "$current" != "$head" ]; then
+  status error "Ревью устарело: в PR уже новый push"
+  exit 0
+fi
+
 read -r outcome count reason < <(python3 "$here/matt_review.py" publish --report "$run/review.json" \
   --head "$head" --out "$run/payload.json")
 case "$outcome" in
