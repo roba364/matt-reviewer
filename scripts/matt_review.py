@@ -35,25 +35,60 @@ def read_standards(cwd):
     return result
 
 
-def brief(repo, pr, key, previous, last):
+def previous_findings(comments, app_login):
+    """The app's earlier inline findings (title line only) with every reply under each of them."""
+    replies = {}
+    for c in comments:
+        if c.get('in_reply_to_id') and c['user']['login'] != app_login:
+            replies.setdefault(c['in_reply_to_id'], []).append(c)
+    lines = []
+    for c in comments:
+        if c['user']['login'] != app_login or c.get('in_reply_to_id'):
+            continue
+        title = c['body'].strip().split('\n')[0]
+        lines.append(f"- `{c['path']}:{c.get('line') or c.get('original_line')}` — {title}")
+        for r in sorted(replies.get(c['id'], []), key=lambda r: r['created_at']):
+            text = ' '.join(r['body'].split())[:800]
+            lines.append(f"  - Ответ {r['user']['login']}: {text}")
+    return '\n'.join(lines)
+
+
+def reply_pending(comments, reviews, app_login, head):
+    """True when someone other than the app replied in a review thread after the app's last review of head."""
+    done = [r['submitted_at'] for r in reviews if r['user']['login'] == app_login and r.get('commit_id') == head]
+    last = max(done) if done else ''
+    return any(c.get('in_reply_to_id') and c['user']['login'] != app_login and c['created_at'] > last
+               for c in comments)
+
+
+def brief(repo, pr, key, previous, last, same_head=False):
     lines = [f'Ревью pull request {repo}#{pr}' + (f' по задаче {key}.' if key else '.'),
              'Пиши summary и все текстовые поля находок (title, problem, why_it_matters, fix_guidance) '
              'на русском языке; пути, идентификаторы и код оставляй как есть.',
              'Каждая находка будет inline-комментарием в PR: problem — что не так, why_it_matters — '
              'последствия, fix_guidance — как исправить.']
-    if last:
+    if same_head:
+        lines += ['', f'HEAD не изменился с прошлого ревью ({last}): автор ответил в тредах, не меняя код. '
+                  'Это раунд по ответам: перепроверь только находки прошлых раундов с учётом ответов, '
+                  'новых находок по коду не ищи.']
+    elif last:
         lines += ['', f'Это повторный раунд: прошлое ревью было на коммите {last}. Проверь изменения '
                   f'{last}..HEAD и пути, которые они затрагивают, а не весь PR заново, и перепроверь '
-                  'каждую находку прошлых раундов по коду на HEAD.',
-                  '', 'Находки прошлых раундов:', previous.strip() or '(нет)']
+                  'каждую находку прошлых раундов по коду на HEAD.']
+    if previous.strip():
+        lines += ['', 'Под находками прошлых раундов — ответы автора. Если автор отклонил находку с причиной, '
+                  'которая верна (вне задачи, противоречит спеке, уже учтено), прими отказ и не поднимай '
+                  'эту находку снова, даже другими словами. Поднимай её повторно, только если причина неверна, '
+                  'и тогда в problem объясни, почему ответ автора не снимает проблему.',
+                  '', 'Находки прошлых раундов:', previous.strip()]
     return '\n'.join(lines)
 
 
-def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last):
+def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last, same_head=False):
     spec = ({'source': f'orchestrator task {key}', 'content': spec_text}
             if key and spec_text and spec_text.strip() else None)
     return {'cwd': cwd, 'base_ref': f'origin/{base}', 'upstream_base': f'origin/{base}',
-            'spec': spec, 'standards': standards, 'task': brief(repo, pr, key, previous, last)}
+            'spec': spec, 'standards': standards, 'task': brief(repo, pr, key, previous, last, same_head)}
 
 
 def _findings(report):
@@ -120,6 +155,10 @@ def main(argv=None):
     req.add_argument('--spec-file')
     req.add_argument('--previous-file')
     req.add_argument('--last')
+    req.add_argument('--same-head', action='store_true')
+    prev = sub.add_parser('previous')
+    for name in ('--comments', '--reviews', '--app', '--head', '--out'):
+        prev.add_argument(name, required=True)
     pub = sub.add_parser('publish')
     for name in ('--report', '--head', '--out'):
         pub.add_argument(name, required=True)
@@ -129,8 +168,14 @@ def main(argv=None):
         read = lambda p: Path(p).read_text(encoding='utf-8') if p and Path(p).is_file() else ''
         request = build_request(args.cwd, args.base, args.repo, args.pr, args.key or None,
                                 read(args.spec_file), read_standards(args.cwd), read(args.previous_file),
-                                args.last or None)
+                                args.last or None, args.same_head)
         Path(args.out).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding='utf-8')
+        return 0
+    if args.cmd == 'previous':
+        comments = json.loads(Path(args.comments).read_text(encoding='utf-8'))
+        reviews = json.loads(Path(args.reviews).read_text(encoding='utf-8'))
+        Path(args.out).write_text(previous_findings(comments, args.app), encoding='utf-8')
+        print('reply' if reply_pending(comments, reviews, args.app, args.head) else 'none')
         return 0
     report = json.loads(Path(args.report).read_text(encoding='utf-8'))
     decision = decide(report, args.head, inline=not args.body_only)
