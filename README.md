@@ -25,7 +25,13 @@ Matt Pocock code review для pull request'ов личных репозитор
 - `app-key.pem` — приватный ключ App (0600);
 - `runs/<owner>_<repo>-<pr>-<head>/` — запрос, лог раннера, `review.json` и опубликованный payload каждого ревью.
 
-Требуются форк Matt-плагина в `~/Desktop/dev/bb-plugin-matt-pocock-canonical` (путь меняется переменной `MATT_SCRIPTS`), залогиненный `codex` CLI и доступ раннера к папке «Рабочий стол» (macOS спросит один раз на раннер).
+- `matt/scripts/` — снимок скриптов Matt runner (`code_review.py`, `review_output.py`, `standards_routes.json`, `review_checklists/`), коммит в `matt/COMMIT`. Раннер не должен читать `~/Desktop`: macOS спрашивает доступ у каждого раннера и, пока запрос не нажат, блокирует папку для всех процессов. Обновление снимка — из обычного терминала:
+
+  ```
+  git -C ~/Desktop/dev/bb-plugin-matt-pocock-canonical archive <commit> scripts/code_review.py scripts/review_output.py scripts/standards_routes.json scripts/review_checklists | tar x -C ~/.codex-review/matt
+  ```
+
+Нужен залогиненный `codex` CLI.
 
 ## Тесты
 

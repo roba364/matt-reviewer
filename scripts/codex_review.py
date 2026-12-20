@@ -14,7 +14,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-MATT_SCRIPTS = Path(os.environ.get('MATT_SCRIPTS', '~/Desktop/dev/bb-plugin-matt-pocock-canonical/scripts')).expanduser()
+# A snapshot of the Matt runner outside ~/Desktop: macOS asks every runner for Desktop access and blocks the folder until answered.
+MATT_SCRIPTS = Path(os.environ.get('MATT_SCRIPTS', '~/.codex-review/matt/scripts')).expanduser()
 JOB_TIMEOUT = 25 * 60
 # Command that starts the Codex CLI; on Apple silicon with an Intel python use '/usr/bin/arch -arm64 codex'.
 CODEX_CMD = os.environ.get('CODEX_CMD', 'codex')
