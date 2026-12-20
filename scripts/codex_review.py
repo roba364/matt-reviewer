@@ -8,6 +8,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shlex
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,8 @@ from pathlib import Path
 
 MATT_SCRIPTS = Path(os.environ.get('MATT_SCRIPTS', '~/Desktop/dev/bb-plugin-matt-pocock-canonical/scripts')).expanduser()
 JOB_TIMEOUT = 25 * 60
+# Command that starts the Codex CLI; on Apple silicon with an Intel python use '/usr/bin/arch -arm64 codex'.
+CODEX_CMD = os.environ.get('CODEX_CMD', 'codex')
 
 
 def _load(name, filename):
@@ -24,7 +27,7 @@ def _load(name, filename):
     return module
 
 
-def codex_transport(jobs, work, model, effort, run=subprocess.run, timeout=JOB_TIMEOUT):
+def codex_transport(jobs, work, model, effort, run=subprocess.run, timeout=JOB_TIMEOUT, command=None):
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
 
@@ -39,7 +42,7 @@ def codex_transport(jobs, work, model, effort, run=subprocess.run, timeout=JOB_T
                   f'The repository checkout at the reviewed HEAD is `{job["cwd"]}`; read the code there and change nothing. '
                   f'Write your answers file `{answers}` exactly as the role contract says; it is the only file you write. '
                   'Follow the task brief, including its language requirement.')
-        args = ['codex', 'exec', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-C', str(work),
+        args = [*shlex.split(command or CODEX_CMD), 'exec', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-C', str(work),
                 '-m', model, '-c', f'model_reasoning_effort="{effort}"', '-']
         try:
             process = run(args, input=prompt, text=True, capture_output=True, timeout=timeout)

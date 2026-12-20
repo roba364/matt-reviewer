@@ -15,6 +15,10 @@ status_context=codex-review
 umask 077
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Apple silicon: start the native Codex even when python runs under Rosetta.
+if [ -z "${CODEX_CMD:-}" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+  export CODEX_CMD="/usr/bin/arch -arm64 codex"
+fi
 # shellcheck source=/dev/null
 . "$conf/app.env" # APP_ID, APP_SLUG; the private key is app-key.pem (0600) next to it
 

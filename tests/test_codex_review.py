@@ -38,6 +38,17 @@ class Transport(unittest.TestCase):
         self.assertIn('packet.json', prompt)
         self.assertIn('/wt', prompt)
 
+    def test_codex_command_prefix(self):
+        calls = []
+
+        def fake(args, input, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, '', '')
+        with tempfile.TemporaryDirectory() as d:
+            cr.codex_transport({'standards': job()}, Path(d), 'm', 'high', run=fake,
+                               command='/usr/bin/arch -arm64 codex')
+        self.assertEqual(calls[0][:4], ['/usr/bin/arch', '-arm64', 'codex', 'exec'])
+
     def test_missing_answers_is_an_error(self):
         fake = lambda args, input, **kw: subprocess.CompletedProcess(args, 1, '', 'boom')
         with tempfile.TemporaryDirectory() as d:
