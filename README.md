@@ -2,7 +2,7 @@
 
 Matt Pocock code review для pull request'ов личных репозиториев. Устроен как ClaudeCodeReview: отдельный репозиторий с GitHub Action; в каждом подключённом репо лежит workflow, который вызывает action на создание PR и на каждый push.
 
-Ревью идёт на self-hosted раннере на личном Mac. Сам разбор делает Matt runner `code_review.py` (оси Standards и Spec) через графы `matt-review*` в BB Graph Studio. Ревью публикует GitHub App `codex-reviewer-roba364`:
+Ревью идёт на self-hosted раннере на личном Mac. Разбор делает Matt runner `code_review.py` (подготовка, контракты осей Standards и Spec, проверка ответов, отчёт); ревьюеров запускает `codex exec` (`scripts/codex_review.py`, модель и effort — как у Matt runner), по одному на ось, параллельно. Ревью публикует GitHub App `codex-reviewer-roba364`:
 
 - каждая находка — inline-комментарий на русском: проблема → последствия → исправление;
 - есть находки → `REQUEST_CHANGES` и статус `codex-review` = failure (merge заблокирован);
@@ -23,10 +23,9 @@ Matt Pocock code review для pull request'ов личных репозитор
 
 - `app.env` — `APP_ID`, `APP_SLUG`;
 - `app-key.pem` — приватный ключ App (0600);
-- `bb-thread` — id треда BB, под которым Graph Studio запускает ревью (Graph Studio не запускает граф без родительского треда);
 - `runs/<owner>_<repo>-<pr>-<head>/` — запрос, лог раннера, `review.json` и опубликованный payload каждого ревью.
 
-Требуется форк Matt-плагина в `~/Desktop/dev/bb-plugin-matt-pocock-canonical` и графы `matt-review*` в BB.
+Требуются форк Matt-плагина в `~/Desktop/dev/bb-plugin-matt-pocock-canonical` (путь меняется переменной `MATT_SCRIPTS`), залогиненный `codex` CLI и доступ раннера к папке «Рабочий стол» (macOS спросит один раз на раннер).
 
 ## Тесты
 

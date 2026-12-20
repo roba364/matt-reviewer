@@ -3,7 +3,8 @@
 # Usage: review.sh <owner/repo> <pr number> <head sha> <base branch>
 # Runs in a checkout of the repository (the action's workflow on a self-hosted runner).
 # Runner-side config in $MATT_REVIEWER_HOME (default ~/.codex-review):
-#   app.env (APP_ID, APP_SLUG), app-key.pem (0600), bb-thread (id of the BB thread that hosts the review runs).
+#   app.env (APP_ID, APP_SLUG), app-key.pem (0600).
+# The reviewers run through `codex exec` (codex_review.py) with the Matt runner's contracts.
 set -euo pipefail
 
 repo=$1 pr=$2 head=$3 base=$4
@@ -11,7 +12,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 conf=${MATT_REVIEWER_HOME:-$HOME/.codex-review}
 conf=${conf/#\~/$HOME}
 status_context=codex-review
-matt="$HOME/Desktop/dev/bb-plugin-matt-pocock-canonical/scripts/code_review.py"
 umask 077
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -47,10 +47,6 @@ review() { # json file
 
 status pending "Matt review проверяет PR"
 trap 'status error "Сбой ревью, см. лог workflow Matt PR Review" || true' ERR
-
-# Graph Studio starts a run only under a parent thread; the review runs are hosted by one idle BB thread.
-BB_THREAD_ID=$(tr -d '[:space:]' <"$conf/bb-thread")
-export BB_THREAD_ID
 
 # Permanent run directory: request, runner log, review.json and the posted payload stay for audit.
 run="$conf/runs/${repo//\//_}-$pr-$head"
@@ -97,8 +93,8 @@ python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --repo "$repo"
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
   --out "$run/request.json"
 
-python3 "$matt" --request-file "$run/request.json" --output-dir "$run" \
-  --capacity-wait-seconds 600 >"$run/runner.log" 2>&1 || true
+python3 "$here/codex_review.py" --request-file "$run/request.json" --output-dir "$run" \
+  >"$run/runner.log" 2>&1 || true
 if [ ! -f "$run/review.json" ]; then
   status error "Matt review не выдал отчёт: $(tail -c 100 "$run/runner.log" | tr '\n' ' ')"
   exit 1
