@@ -50,6 +50,25 @@ review() { # json file
   gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$1" >/dev/null
 }
 
+# Earlier rounds: the app's reviews and inline findings, with the author's replies under them.
+app_login="${APP_SLUG}[bot]"
+meta=$(mktemp -d)
+trap 'rm -rf "$meta"' EXIT
+gh api --paginate "repos/$repo/pulls/$pr/reviews?per_page=100" | jq -s add >"$meta/reviews.json"
+gh api --paginate "repos/$repo/pulls/$pr/comments?per_page=100" | jq -s add >"$meta/comments.json"
+pending_reply=$(python3 "$here/matt_review.py" previous --comments "$meta/comments.json" --reviews "$meta/reviews.json" \
+  --app "$app_login" --head "$head" --out "$meta/previous.md")
+# A reply in a review thread re-runs the review only when it came after the app's last review of this head.
+if [ "${EVENT_NAME:-pull_request}" = pull_request_review_comment ] && [ "$pending_reply" != reply ]; then
+  echo "No reply after the last review of $head; nothing to do."
+  exit 0
+fi
+# The reviewer and the author may keep disagreeing on one head: after three reviews of it a human decides.
+if [ "$(jq --arg me "$app_login" --arg h "$head" '[.[] | select(.user.login == $me and .commit_id == $h)] | length' "$meta/reviews.json")" -ge 3 ]; then
+  status failure "Спор по находкам на этом коммите: нужно решение человека"
+  exit 0
+fi
+
 status pending "Matt review проверяет PR"
 trap 'status error "Сбой ревью, см. лог workflow Matt PR Review" || true' ERR
 
@@ -58,7 +77,7 @@ run="$conf/runs/${repo//\//_}-$pr-$head"
 [ -e "$run" ] && mv "$run" "$run.prev-$(date +%s)"
 mkdir -p "$run"
 wt="$run/worktree"
-cleanup() { git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; }
+cleanup() { git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"; }
 trap cleanup EXIT
 
 # Non-interactive fetch with the app token (git would wait for a password otherwise).
@@ -75,16 +94,15 @@ fi
 # Tracked-clean worktree pinned to the PR head.
 git worktree add --detach -q "$wt" "$head"
 
-# A repeat round: findings the app left before and the commit they were made on.
-app_login="${APP_SLUG}[bot]"
-last=$(gh api "repos/$repo/pulls/$pr/reviews?per_page=100" |
-  jq -r --arg me "$app_login" '[.[] | select(.user.login == $me and .commit_id != null)] | last | .commit_id // empty')
-if [ -n "$last" ] && [ "$last" != "$head" ] && git merge-base --is-ancestor "$last" "$head" 2>/dev/null; then
-  gh api "repos/$repo/pulls/$pr/comments?per_page=100" |
-    jq -r --arg me "$app_login" '.[] | select(.user.login == $me) | "- `\(.path):\(.line // .original_line)` — \(.body | split("\n")[0])"' >"$run/previous.md"
-else
+# A repeat round: the commit of the app's last review; the same head means a round on the author's replies.
+last=$(jq -r --arg me "$app_login" '[.[] | select(.user.login == $me and .commit_id != null)] | last | .commit_id // empty' "$meta/reviews.json")
+same_head=()
+if [ -n "$last" ] && [ "$last" = "$head" ]; then
+  same_head=(--same-head)
+elif [ -z "$last" ] || ! git merge-base --is-ancestor "$last" "$head" 2>/dev/null; then
   last=""
 fi
+cp "$meta/previous.md" "$run/previous.md"
 
 # Spec: the orchestrator task named by the branch or the PR body; none means a -nospec review.
 gh pr view "$pr" -R "$repo" --json headRefName,body >"$run/pr.json"
@@ -96,7 +114,7 @@ fi
 
 python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --repo "$repo" --pr "$pr" \
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
-  --out "$run/request.json"
+  "${same_head[@]}" --out "$run/request.json"
 
 python3 "$here/codex_review.py" --request-file "$run/request.json" --output-dir "$run" \
   >"$run/runner.log" 2>&1 || true

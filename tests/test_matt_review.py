@@ -133,5 +133,43 @@ class Cli(unittest.TestCase):
             self.assertEqual(req['standards'][0]['source'], 'AGENTS.md')
 
 
+APP = 'codex-reviewer-roba364[bot]'
+COMMENTS = [
+    {'id': 1, 'user': {'login': APP}, 'path': 'a.sh', 'line': 3, 'original_line': 3,
+     'body': '**P2 · Стандарты: Падает на пробеле**\n\n**Проблема.** длинно', 'created_at': '2026-12-20T10:00:00Z'},
+    {'id': 2, 'user': {'login': 'roba364'}, 'in_reply_to_id': 1,
+     'body': 'Отклоняю: вне задачи, спека требует путь как есть.', 'created_at': '2026-12-20T10:05:00Z'},
+    {'id': 3, 'user': {'login': APP}, 'path': 'b.sh', 'line': None, 'original_line': 7,
+     'body': '**P3 · Стандарты: Дубль**', 'created_at': '2026-12-20T10:00:01Z'},
+]
+REVIEWS = [{'user': {'login': APP}, 'commit_id': 'h1', 'submitted_at': '2026-12-20T10:01:00Z'}]
+
+
+class Previous(unittest.TestCase):
+    def test_lists_app_findings_with_author_replies(self):
+        text = mr.previous_findings(COMMENTS, APP)
+        self.assertIn('`a.sh:3` — **P2 · Стандарты: Падает на пробеле**', text)
+        self.assertNotIn('длинно', text)
+        self.assertIn('Ответ roba364: Отклоняю: вне задачи', text)
+        self.assertIn('`b.sh:7`', text)
+
+    def test_reply_pending_after_last_app_review(self):
+        self.assertTrue(mr.reply_pending(COMMENTS, REVIEWS, APP, 'h1'))
+        later = [dict(REVIEWS[0], submitted_at='2026-12-20T10:06:00Z')]
+        self.assertFalse(mr.reply_pending(COMMENTS, later, APP, 'h1'))
+
+
+class Brief(unittest.TestCase):
+    def test_previous_findings_ask_to_weigh_replies(self):
+        text = mr.brief('r/x', 1, None, '- old', 'abc', same_head=False)
+        self.assertIn('ответ', text.lower())
+        self.assertIn('не поднимай', text)
+
+    def test_same_head_round_reviews_only_previous_findings(self):
+        text = mr.brief('r/x', 1, None, '- old', 'abc', same_head=True)
+        self.assertIn('HEAD не изменился', text)
+        self.assertIn('новых находок', text)
+
+
 if __name__ == '__main__':
     unittest.main()
