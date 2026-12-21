@@ -77,7 +77,18 @@ run="$conf/runs/${repo//\//_}-$pr-$head"
 [ -e "$run" ] && mv "$run" "$run.prev-$(date +%s)"
 mkdir -p "$run"
 wt="$run/worktree"
-cleanup() { git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"; }
+# bash 3.2 (the runner's /bin/bash) ends an unbound-variable crash with the trap's status and shows $? = 0
+# inside it, so a crash looked green and left the status pending: only finished=1 marks a clean end.
+finished=
+cleanup() {
+  local rc=$?
+  git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"
+  if [ "$rc" = 0 ] && [ "$finished" != 1 ]; then
+    status error "Сбой ревью, см. лог workflow Matt PR Review" || true
+    rc=1
+  fi
+  exit "$rc"
+}
 trap cleanup EXIT
 
 # Non-interactive fetch with the app token (git would wait for a password otherwise).
@@ -88,6 +99,7 @@ if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
   jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "**Matt review:** изменений в коде нет."}' >"$run/payload.json"
   review "$run/payload.json"
   status success "Замечаний нет"
+  finished=1
   exit 0
 fi
 
@@ -115,7 +127,7 @@ fi
 merge_base=$(git merge-base "origin/$base" "$head")
 python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --base-ref "$merge_base" --repo "$repo" --pr "$pr" \
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
-  "${same_head[@]}" --out "$run/request.json"
+  ${same_head[@]+"${same_head[@]}"} --out "$run/request.json"
 
 python3 "$here/codex_review.py" --request-file "$run/request.json" --output-dir "$run" \
   >"$run/runner.log" 2>&1 || true
@@ -128,6 +140,7 @@ fi
 current=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
 if [ "$current" != "$head" ]; then
   status error "Ревью устарело: в PR уже новый push"
+  finished=1
   exit 0
 fi
 
@@ -152,3 +165,4 @@ case "$outcome" in
     exit 1
     ;;
 esac
+finished=1
