@@ -20,3 +20,12 @@ runs:
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: '"$GITHUB_ACTION_PATH/scripts/review.sh" "$REPO" "$PR" "$HEAD_SHA" "$BASE_REF"'
+    # Runs even after a failed review: a squash merge turns a non-owner commit author into Co-authored-by.
+    - name: Commit authors
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+      run: '"$GITHUB_ACTION_PATH/scripts/check_authors.sh" "$REPO" "$PR"'
