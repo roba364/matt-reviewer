@@ -42,9 +42,14 @@ app_token() {
 GH_TOKEN=$(app_token)
 export GH_TOKEN GH_PROMPT_DISABLED=1 GH_PAGER=cat
 
-status() { # state description
+post_status() { # state description
   gh api -X POST "repos/$repo/statuses/$head" -f state="$1" -f context="$status_context" \
     -f description="$2" >/dev/null
+}
+final_status=
+status() { # state description; any state but pending is the run's final word
+  [ "$1" = pending ] || final_status=1
+  post_status "$1" "$2"
 }
 review() { # json file
   gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$1" >/dev/null
@@ -77,7 +82,18 @@ run="$conf/runs/${repo//\//_}-$pr-$head"
 [ -e "$run" ] && mv "$run" "$run.prev-$(date +%s)"
 mkdir -p "$run"
 wt="$run/worktree"
-cleanup() { git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"; }
+# A crash the ERR trap does not see (an unbound variable) left the status pending. bash 3.2 (the runner's
+# /bin/bash) even ends it with the trap's status and shows $? = 0 inside it, so only finished=1 marks a clean end.
+finished=
+cleanup() {
+  local rc=$?
+  git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"
+  if [ "$finished" != 1 ]; then
+    [ -n "$final_status" ] || status error "Сбой ревью, см. лог workflow Matt PR Review" || true
+    [ "$rc" != 0 ] || rc=1
+  fi
+  exit "$rc"
+}
 trap cleanup EXIT
 
 # Non-interactive fetch with the app token (git would wait for a password otherwise).
@@ -88,6 +104,7 @@ if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
   jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "**Matt review:** изменений в коде нет."}' >"$run/payload.json"
   review "$run/payload.json"
   status success "Замечаний нет"
+  finished=1
   exit 0
 fi
 
@@ -115,7 +132,7 @@ fi
 merge_base=$(git merge-base "origin/$base" "$head")
 python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --base-ref "$merge_base" --repo "$repo" --pr "$pr" \
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
-  "${same_head[@]}" --out "$run/request.json"
+  ${same_head[@]+"${same_head[@]}"} --out "$run/request.json"
 
 python3 "$here/codex_review.py" --request-file "$run/request.json" --output-dir "$run" \
   >"$run/runner.log" 2>&1 || true
@@ -128,6 +145,7 @@ fi
 current=$(gh api "repos/$repo/pulls/$pr" --jq .head.sha)
 if [ "$current" != "$head" ]; then
   status error "Ревью устарело: в PR уже новый push"
+  finished=1
   exit 0
 fi
 
@@ -152,3 +170,4 @@ case "$outcome" in
     exit 1
     ;;
 esac
+finished=1
