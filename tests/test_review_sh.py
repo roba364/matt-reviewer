@@ -27,12 +27,17 @@ class ReviewShTest(unittest.TestCase):
         cleanup = re.search(r"^cleanup\(\) \{$.*?^\}$", self.text, re.M | re.S).group(0)
         # bash 3.2 exits with the trap's status after an unbound-variable error, so cleanup must keep $?.
         # bash 3.2 even shows $? = 0 inside the trap then, so only an explicit finished flag tells success apart.
-        prelude = f'set -euo pipefail; wt=/nonexistent; meta=$(mktemp -d); finished=; status() {{ echo "status $1"; }}; {cleanup}; trap cleanup EXIT; '
+        status = re.search(r"^status\(\) \{.*?^\}$", self.text, re.M | re.S).group(0)
+        prelude = (f'set -euo pipefail; wt=/nonexistent; meta=$(mktemp -d); finished=; final_status=; '
+                   f'post_status() {{ echo "status $1"; }}; {status}; {cleanup}; trap cleanup EXIT; ')
         crash = subprocess.run([BASH, "-c", prelude + 'echo "$undefined_var"'], capture_output=True, text=True)
         self.assertNotEqual(crash.returncode, 0)
         self.assertIn("status error", crash.stdout)
         done = subprocess.run([BASH, "-c", prelude + "finished=1; exit 0"], capture_output=True, text=True)
         self.assertEqual((done.returncode, done.stdout), (0, ""))
+        # A handled failure already posted its own status; cleanup must not overwrite it.
+        handled = subprocess.run([BASH, "-c", prelude + 'status error "no report"; exit 1'], capture_output=True, text=True)
+        self.assertEqual((handled.returncode, handled.stdout), (1, "status error\n"))
 
     def test_every_successful_exit_after_the_cleanup_trap_marks_the_run_finished(self):
         body = self.text.split("\ntrap cleanup EXIT\n", 1)[1]

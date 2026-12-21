@@ -42,9 +42,14 @@ app_token() {
 GH_TOKEN=$(app_token)
 export GH_TOKEN GH_PROMPT_DISABLED=1 GH_PAGER=cat
 
-status() { # state description
+post_status() { # state description
   gh api -X POST "repos/$repo/statuses/$head" -f state="$1" -f context="$status_context" \
     -f description="$2" >/dev/null
+}
+final_status=
+status() { # state description; any state but pending is the run's final word
+  [ "$1" = pending ] || final_status=1
+  post_status "$1" "$2"
 }
 review() { # json file
   gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$1" >/dev/null
@@ -77,15 +82,15 @@ run="$conf/runs/${repo//\//_}-$pr-$head"
 [ -e "$run" ] && mv "$run" "$run.prev-$(date +%s)"
 mkdir -p "$run"
 wt="$run/worktree"
-# bash 3.2 (the runner's /bin/bash) ends an unbound-variable crash with the trap's status and shows $? = 0
-# inside it, so a crash looked green and left the status pending: only finished=1 marks a clean end.
+# A crash the ERR trap does not see (an unbound variable) left the status pending. bash 3.2 (the runner's
+# /bin/bash) even ends it with the trap's status and shows $? = 0 inside it, so only finished=1 marks a clean end.
 finished=
 cleanup() {
   local rc=$?
   git worktree remove --force "$wt" 2>/dev/null || true; git worktree prune 2>/dev/null || true; rm -rf "$meta"
-  if [ "$rc" = 0 ] && [ "$finished" != 1 ]; then
-    status error "Сбой ревью, см. лог workflow Matt PR Review" || true
-    rc=1
+  if [ "$finished" != 1 ]; then
+    [ -n "$final_status" ] || status error "Сбой ревью, см. лог workflow Matt PR Review" || true
+    [ "$rc" != 0 ] || rc=1
   fi
   exit "$rc"
 }
