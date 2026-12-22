@@ -7,6 +7,7 @@ prints "<approve|changes|blocked> <findings> <reason>".
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -92,6 +93,12 @@ def build_request(cwd, base, repo, pr, key, spec_text, standards, previous, last
             'spec': spec, 'standards': standards, 'task': brief(repo, pr, key, previous, last, same_head)}
 
 
+def delta_diff(cwd, last):
+    # The reviewer has no shell, so a repeat round gets the changes since the last review ready-made.
+    return subprocess.run(['git', '-C', cwd, 'diff', '--no-ext-diff', f'{last}..HEAD'], check=True, text=True,
+                          stdout=subprocess.PIPE).stdout
+
+
 def _findings(report):
     result = []
     for axis, label in AXES:
@@ -171,6 +178,8 @@ def main(argv=None):
         request = build_request(args.cwd, args.base, args.repo, args.pr, args.key or None,
                                 read(args.spec_file), read_standards(args.cwd), read(args.previous_file),
                                 args.last or None, args.same_head, args.base_ref or None)
+        if args.last and not args.same_head:
+            request['delta_diff'] = delta_diff(args.cwd, args.last)
         Path(args.out).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding='utf-8')
         return 0
     if args.cmd == 'previous':

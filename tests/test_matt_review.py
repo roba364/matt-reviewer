@@ -71,6 +71,27 @@ class Request(unittest.TestCase):
         self.assertIn('старое', req['task'])
 
 
+    def test_repeat_round_request_carries_the_delta_diff(self):
+        with tempfile.TemporaryDirectory() as d:
+            git = lambda *a: subprocess.run(['git', '-C', d, '-c', 'user.name=t', '-c', 'user.email=t@t', *a],
+                                            check=True, capture_output=True, text=True).stdout.strip()
+            git('init', '-q')
+            shas = []
+            for text in ('one\n', 'two\n'):
+                Path(d, 'a.txt').write_text(text)
+                git('add', '.')
+                git('commit', '-qm', text.strip())
+                shas.append(git('rev-parse', 'HEAD'))
+            base = ['request', '--cwd', d, '--base', 'main', '--repo', 'r/x', '--pr', '1', '--out', f'{d}/r.json']
+            read = lambda: json.loads(Path(d, 'r.json').read_text())
+            mr.main([*base, '--last', shas[0]])
+            self.assertIn('+two', read()['delta_diff'])
+            mr.main([*base, '--last', shas[1], '--same-head'])
+            self.assertNotIn('delta_diff', read())
+            mr.main(base)
+            self.assertNotIn('delta_diff', read())
+
+
 class Decide(unittest.TestCase):
     def test_no_findings_approves(self):
         d = mr.decide(report(), 'h1')
