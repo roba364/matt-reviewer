@@ -15,7 +15,7 @@ with log.open('a') as f:
 if args[1] == 'export':
     effort = {'matt-review-medium': 'medium', 'matt-review': 'high'}[args[2].removesuffix('-nospec')]
     ids = ['review', 'review_2', 'review_3'] + ([] if args[2].endswith('-nospec') else ['judge'])
-    print(json.dumps({'graph': {'nodes': [{'id': n, 'providerId': 'codex', 'model': 'gpt-6.2-sol', 'reasoningLevel': effort} for n in ids]}}))
+    print(json.dumps({'graph': {'nodes': [{'id': n, 'providerId': 'claude-code', 'model': 'claude-opus-5-6', 'reasoningLevel': effort} for n in ids]}}))
     sys.exit()
 if args[1] == 'run':
     count = sum((x[1] == 'run' for x in calls))

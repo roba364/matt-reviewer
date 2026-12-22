@@ -71,7 +71,7 @@ class GraphMerge(unittest.TestCase):
 
         def run(args):
             if args[2] == 'export':
-                pin = {'providerId': 'codex', 'model': 'gpt-6.2-sol', 'reasoningLevel': 'medium'}
+                pin = {'providerId': 'claude-code', 'model': 'claude-opus-5-6', 'reasoningLevel': 'medium'}
                 return json.dumps({'graph': {'nodes': [{'id': 'split'}, {'id': 'review', **pin}]}})
             return 'run_0123abcd-456  done\n'
 

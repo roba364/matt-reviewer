@@ -20,7 +20,7 @@ Matt Pocock code review для pull request'ов личных репозитор
 - Чек-лист отдельного репозитория: `scripts/matt/review_checklists/<имя репозитория>.md`. Для закрытых проектов — `~/.codex-review/review_checklists/<имя репозитория>.md` на Mac: он важнее одноимённого из репозитория и в git не попадает.
 - Какие страницы wiki обязательны для каких путей: `~/.codex-review/standards_routes.json`, тоже только на Mac.
 - Что считать повтором: `_MERGE` в `scripts/matt/code_review.py`.
-- Модель, effort и инструменты ревьюера: `scripts/claude_review.py`.
+- Модель, effort и инструменты ревьюера PR: `scripts/claude_review.py`. Модель ревью внутри BB: `REVIEW_MODEL` в `scripts/matt/code_review.py` и та же модель в узлах графов `matt-review*` Graph Studio, менять вместе.
 - Язык, повторные раунды, ответы автора, approve или request changes: `scripts/matt_review.py`.
 - Статусы, лимит ревью на коммит, публикация: `scripts/review.sh`.
 

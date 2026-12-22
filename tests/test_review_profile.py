@@ -34,8 +34,8 @@ def private_home(test):
     return home
 
 
-def graph(name, reasoning, model='gpt-6.2-sol'):
-    nodes = [{'id': n, 'providerId': 'codex', 'model': model, 'reasoningLevel': reasoning}
+def graph(name, reasoning, model='claude-opus-5-6'):
+    nodes = [{'id': n, 'providerId': 'claude-code', 'model': model, 'reasoningLevel': reasoning}
              for n in ('review', 'review_2', 'review_3', 'judge')]
     return json.dumps({'graph': {'id': name, 'nodes': nodes}})
 
@@ -120,7 +120,7 @@ class Effort(unittest.TestCase):
         repo.write('src/a.ts', 'export const a = 1\n')
         repo.commit('small')
         self.assertEqual(repo.prepare(self.r, effort='high')['reviewer']['graph'], 'matt-review')
-        for extra in ({'effort': 'xhigh'}, {'effort': 'ultra'}, {'model': 'gpt-6.2-sol'}):
+        for extra in ({'effort': 'xhigh'}, {'effort': 'ultra'}, {'model': 'claude-opus-5-6'}):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 repo.prepare(self.r, **extra)
 
@@ -210,17 +210,17 @@ class Pin(unittest.TestCase):
     def setUp(self):
         self.r = load()
 
-    def test_runs_the_graph_of_the_chosen_effort_only_when_pinned_to_gpt_6_2_sol(self):
+    def test_runs_the_graph_of_the_chosen_effort_only_when_pinned_to_the_review_model(self):
         exported = []
-        def run(name, reasoning, model='gpt-6.2-sol'):
+        def run(name, reasoning, model='claude-opus-5-6'):
             def inner(args):
                 exported.append(args)
                 return graph(name, reasoning, model)
             return inner
         self.r.assert_review_graph_pinned(run('matt-review', 'high'), graph='matt-review', effort='high')
         self.assertEqual(exported[-1], ['bb', 'graph-studio', 'export', 'matt-review'])
-        for reasoning, model in (('medium', 'gpt-6.2-sol'), ('high', 'gpt-6.1-sol')):
-            with self.subTest(reasoning=reasoning, model=model), self.assertRaisesRegex(RuntimeError, 'gpt-6.2-sol reasoning high'):
+        for reasoning, model in (('medium', 'claude-opus-5-6'), ('high', 'gpt-6.1-sol')):
+            with self.subTest(reasoning=reasoning, model=model), self.assertRaisesRegex(RuntimeError, 'claude-opus-5-6 reasoning high'):
                 self.r.assert_review_graph_pinned(run('matt-review', reasoning, model), graph='matt-review', effort='high')
 
 

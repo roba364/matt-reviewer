@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 
-REVIEW_MODEL = {'providerId': 'codex', 'model': 'gpt-6.2-sol'}
+REVIEW_MODEL = {'providerId': 'claude-code', 'model': 'claude-opus-5-6'}
 EFFORT_GRAPHS = {'medium': 'matt-review-medium', 'high': 'matt-review'}
 SMALL_DIFF_LINES = 80
 SMALL_DIFF_FILES = 3

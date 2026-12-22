@@ -23,7 +23,7 @@ def git(repo, *args):
 
 
 def review_graph(node_ids=('review', 'review_2', 'review_3', 'judge'), **node_overrides):
-    pin = {'providerId': 'codex', 'model': 'gpt-6.2-sol', 'reasoningLevel': 'high'}
+    pin = {'providerId': 'claude-code', 'model': 'claude-opus-5-6', 'reasoningLevel': 'high'}
     nodes = [{'id': node_id, **pin, **node_overrides.get(node_id, {})}
              for node_id in node_ids]
     return json.dumps({'version': 1, 'graph': {'id': 'matt-review', 'nodes': nodes}})
@@ -97,7 +97,7 @@ class CodeReviewExecution(unittest.TestCase):
             self.assertEqual(job['packet']['review'], prepared)
             self.assertTrue(job['body'])
             self.assertEqual(result['axes'][axis]['findings'], answers(axis)['findings'])
-            self.assertEqual(result['axes'][axis]['requested'], {'runner': 'graph-studio', 'graph': prepared['reviewer']['graph'], 'providerId': 'codex', 'model': 'gpt-6.2-sol', 'reasoningLevel': prepared['effort']})
+            self.assertEqual(result['axes'][axis]['requested'], {'runner': 'graph-studio', 'graph': prepared['reviewer']['graph'], 'providerId': 'claude-code', 'model': 'claude-opus-5-6', 'reasoningLevel': prepared['effort']})
         self.assertNotEqual(jobs['standards']['role_contract'], jobs['spec']['role_contract'])
         self.assertEqual(before, (self.file.read_bytes(), git(self.repo, 'ls-files', '--stage'), git(self.repo, 'rev-parse', 'HEAD')))
 
@@ -469,7 +469,7 @@ class GraphTransport(unittest.TestCase):
                 self.jobs, work_dir=self.temp.name, poll_seconds=0,
                 run=lambda args: review_graph(), launch=lambda args: (1, '', 'Unknown graph matt-review'))
 
-    def test_t4_refuses_to_run_unless_both_review_nodes_are_pinned_to_gpt_6_2_sol_high(self):
+    def test_t4_refuses_to_run_unless_both_review_nodes_are_pinned_to_the_review_model_high(self):
         for overrides in ({'review': {'model': 'claude-opus-5-5', 'providerId': 'claude-code'}},
                           {'judge': {'reasoningLevel': 'medium'}},
                           {'judge': {'providerId': None, 'model': None, 'reasoningLevel': None}}):
@@ -479,7 +479,7 @@ class GraphTransport(unittest.TestCase):
                 if args[:3] == ['bb', 'graph-studio', 'export']:
                     return review_graph(**overrides)
                 return 'Run run_should1-not started.'
-            with self.assertRaisesRegex(RuntimeError, 'gpt-6.2-sol'):
+            with self.assertRaisesRegex(RuntimeError, 'claude-opus-5-6'):
                 self.module.graph_transport(self.jobs, work_dir=self.temp.name, run=run, launch=lambda args: (0, run(args), ''), poll_seconds=0)
             self.assertFalse(any(args[:3] == ['bb', 'graph-studio', 'run'] for args in calls))
 

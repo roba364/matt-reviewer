@@ -92,7 +92,7 @@ class CodeReviewContract(unittest.TestCase):
             self.prepare(cwd=self.temp.name)
 
     def test_c6_model_choice_belongs_to_the_graph(self):
-        for changes in ({'model': 'gpt-6.2-sol'}, {'effort': 'low'}):
+        for changes in ({'model': 'claude-opus-5-6'}, {'effort': 'low'}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.prepare(**changes)
         self.assertFalse(hasattr(self.module, '_roles'))
