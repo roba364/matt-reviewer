@@ -60,7 +60,7 @@ def _reviewer(effort, standards_passes=1):
 def _repo_profile(cwd):
     remotes = _git(cwd, 'config', '--get-regexp', r'^remote\..*\.url$') if _git(cwd, 'remote').strip() else ''
     for profile in PROFILES:
-        if any(re.search(rf'[:/]{profile}(?:\.git)?$', line.split()[-1]) for line in remotes.splitlines()):
+        if any(re.search(rf'[:/]{re.escape(profile)}(?:\.git)?$', line.split()[-1]) for line in remotes.splitlines()):
             return profile
     return None
 

@@ -21,6 +21,7 @@ class MattRunner(unittest.TestCase):
             scripts = Path(d, 'matt')
             shutil.copytree(cr.MATT_SCRIPTS, scripts)
             (scripts / 'review_checklists' / 'demo.md').write_text('- check X')
+            (scripts / 'review_checklists' / 'd.mo.md').write_text('- another repo')
             repo = Path(d, 'repo')
             subprocess.run(['git', 'init', '-q', str(repo)], check=True)
             subprocess.run(['git', '-C', str(repo), 'remote', 'add', 'origin', 'https://github.com/o/demo.git'], check=True)
