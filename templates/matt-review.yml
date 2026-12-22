@@ -16,9 +16,10 @@ jobs:
       && (github.event_name != 'pull_request' || github.event.action != 'edited' || github.event.changes.base != null)
       && (github.event_name != 'pull_request_review_comment'
           || (github.event.comment.in_reply_to_id && github.event.comment.user.type != 'Bot'))
-    # One review per PR at a time; a newer push waits and then reviews the latest head.
+    # A newer push or reply replaces the waiting run of the same kind. The kinds have separate
+    # groups: a reply that replaced the run of a push would leave a cancelled check on the head.
     concurrency:
-      group: matt-review-${{ github.event.pull_request.number }}
+      group: matt-review-${{ github.event.pull_request.number }}-${{ github.event_name }}
       cancel-in-progress: false
     runs-on: [self-hosted, matt-review]
     timeout-minutes: 60
