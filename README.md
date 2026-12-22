@@ -11,6 +11,16 @@ Matt Pocock code review для pull request'ов личных репозитор
 
 На повторный push разбор идёт по дельте с прошлого ревью App; находки прошлых раундов передаются ревьюеру для перепроверки. Spec — задача orchestrator, ключ которой есть в ветке (`bb/orch-<key>-…`) или в теле PR; без задачи граф `-nospec`. Стандарты — `AGENTS.md`, `CLAUDE.md`, `CODING_STANDARDS.md`, `CONTRIBUTING.md` из head.
 
+## Где менять поведение
+
+Этот репозиторий — единственный источник ревью PR: push в `main` действует со следующего ревью во всех подключённых репозиториях. Копии в `~/actions-runners/*/_work/_actions/` — кеш раннеров, их не правят.
+
+- Что искать (критерии Standards и Spec): `_STANDARDS`, `_SPEC`, `_COMMON` в `scripts/matt/code_review.py`.
+- Чек-лист отдельного репозитория: `scripts/matt/review_checklists/<имя репозитория>.md`.
+- Модель, effort и инструменты ревьюера: `scripts/claude_review.py`.
+- Язык, повторные раунды, ответы автора, approve или request changes: `scripts/matt_review.py`.
+- Статусы, лимит ревью на коммит, публикация: `scripts/review.sh`.
+
 ## Подключение репозитория
 
 1. На личном Mac зарегистрируйте раннер для репо с меткой `matt-review` (нужны права admin на репо).
@@ -24,12 +34,6 @@ Matt Pocock code review для pull request'ов личных репозитор
 - `app.env` — `APP_ID`, `APP_SLUG`;
 - `app-key.pem` — приватный ключ App (0600);
 - `runs/<owner>_<repo>-<pr>-<head>/` — запрос, лог раннера, `review.json` и опубликованный payload каждого ревью.
-
-- `matt/scripts/` — снимок скриптов Matt runner (`code_review.py`, `review_output.py`, `standards_routes.json`, `review_checklists/`), коммит в `matt/COMMIT`. Раннер не должен читать `~/Desktop`: macOS спрашивает доступ у каждого раннера и, пока запрос не нажат, блокирует папку для всех процессов. Обновление снимка — из обычного терминала:
-
-  ```
-  git -C ~/Desktop/dev/bb-plugin-matt-pocock-canonical archive <commit> scripts/code_review.py scripts/review_output.py scripts/standards_routes.json scripts/review_checklists | tar x -C ~/.codex-review/matt
-  ```
 
 Нужен залогиненный `claude` CLI.
 

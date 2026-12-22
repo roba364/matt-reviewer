@@ -11,7 +11,6 @@ repo=$1 pr=$2 head=$3 base=$4
 here=$(cd "$(dirname "$0")" && pwd)
 conf=${MATT_REVIEWER_HOME:-$HOME/.codex-review}
 conf=${conf/#\~/$HOME}
-export MATT_SCRIPTS="${MATT_SCRIPTS:-$conf/matt/scripts}"
 status_context=codex-review
 umask 077
 

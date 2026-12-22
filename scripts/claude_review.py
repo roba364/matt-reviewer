@@ -14,8 +14,8 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-# A snapshot of the Matt runner outside ~/Desktop: macOS asks every runner for Desktop access and blocks the folder until answered.
-MATT_SCRIPTS = Path(os.environ.get('MATT_SCRIPTS', '~/.codex-review/matt/scripts')).expanduser()
+# The Matt runner: review criteria, role contracts, validation, report and per-repo checklists.
+MATT_SCRIPTS = Path(__file__).resolve().parent / 'matt'
 JOB_TIMEOUT = 25 * 60
 CLAUDE_CMD = os.environ.get('CLAUDE_CMD', 'claude')
 REVIEW_MODEL = {'providerId': 'claude-code', 'model': 'claude-opus-5-6'}

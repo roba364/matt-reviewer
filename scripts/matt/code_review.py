@@ -1,0 +1,466 @@
+import argparse
+import copy
+import importlib.util
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+REVIEW_MODEL = {'providerId': 'codex', 'model': 'gpt-6.2-sol'}
+EFFORT_GRAPHS = {'medium': 'matt-review-medium', 'high': 'matt-review'}
+SMALL_DIFF_LINES = 80
+SMALL_DIFF_FILES = 3
+_TEST_PATH = r'(?:__tests__/|[.](?:test|spec)[.])'
+_NON_CODE_PATH = r'(?:[.](?:md|txt)$|^wiki/|^docs/)'
+# A repo has a profile when review_checklists/<repo name>.md exists.
+PROFILES = tuple(sorted(p.stem for p in Path(__file__).with_name('review_checklists').glob('*.md') if p.stem != 'README'))
+LARGE_DIFF_LINES = 1500
+LARGE_DIFF_PASSES = 3
+NODE_OF_JOB = {'standards': 'review', **{f'standards_{n}': f'review_{n}' for n in range(2, LARGE_DIFF_PASSES + 1)},
+               'spec': 'judge'}
+
+
+def standards_pass_count(changed_lines):
+    return LARGE_DIFF_PASSES if changed_lines > LARGE_DIFF_LINES else 1
+
+
+def _git(cwd, *args):
+    try:
+        return subprocess.run(
+            ['git', '-C', cwd, *args], check=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        raise ValueError(f'git command failed: {args[0]}') from exc
+
+
+def _clean(cwd):
+    if _git(cwd, 'status', '--porcelain=v1', '--untracked-files=no'):
+        raise ValueError('tracked worktree or index is dirty')
+
+
+def _source(value):
+    if not isinstance(value, dict) or any(
+        not isinstance(value.get(key), str) or not value[key].strip()
+        for key in ('source', 'content')
+    ):
+        raise ValueError('source and content must be non-empty strings')
+
+
+def _reviewer(effort, standards_passes=1):
+    graph = EFFORT_GRAPHS[effort] + ('-large' if standards_passes > 1 else '')
+    return {'runner': 'graph-studio', 'graph': graph, 'read_only': True}
+
+
+def _repo_profile(cwd):
+    remotes = _git(cwd, 'config', '--get-regexp', r'^remote\..*\.url$') if _git(cwd, 'remote').strip() else ''
+    for profile in PROFILES:
+        if any(re.search(rf'[:/]{profile}(?:\.git)?$', line.split()[-1]) for line in remotes.splitlines()):
+            return profile
+    return None
+
+
+def review_effort(requested, paths, changed_lines):
+    if requested is not None:
+        if requested not in EFFORT_GRAPHS:
+            raise ValueError(f'effort must be one of {sorted(EFFORT_GRAPHS)}')
+        return requested
+    code = [path for path in paths if not re.search(_TEST_PATH, path)]
+    production = [path for path in code if not re.search(_NON_CODE_PATH, path)]
+    if changed_lines <= SMALL_DIFF_LINES and len(paths) <= SMALL_DIFF_FILES and not production:
+        return 'medium'
+    return 'high'
+
+
+def _checklist(profile):
+    path = Path(__file__).with_name('review_checklists') / f'{profile}.md' if profile else None
+    if path is None or not path.is_file():
+        return None
+    return {'source': f'review checklist {profile}', 'content': path.read_text(encoding='utf-8')}
+
+
+def _routed_standards(cwd, head, base, explicit):
+    # Routing is personal policy; wiki contents always come from the reviewed HEAD.
+    routes = json.loads(Path(__file__).with_name('standards_routes.json').read_text()).get(_repo_profile(cwd))
+    if not routes:
+        return explicit
+    paths = _git(cwd, 'diff', '--name-only', base, head, '--').splitlines()
+    required = {page for route in routes for page in route['pages']
+                if any(re.search(route['pattern'], path) and not re.search(_TEST_PATH, path) for path in paths)}
+    if not required:
+        return explicit
+    home = _git(cwd, 'show', f'{head}:wiki/Home.md')
+    ordered = re.findall(r'\]\(([^)#]+)\.md(?:#[^)]*)?\)', home)
+    missing = required - set(ordered)
+    if missing:
+        raise ValueError(f'required standards absent from wiki/Home.md: {sorted(missing)}')
+    result = copy.deepcopy(explicit)
+    existing = {entry['source'] for entry in result}
+    for page in dict.fromkeys(ordered):
+        if page not in required:
+            continue
+        source = f'wiki/{page}.md'
+        content = _git(cwd, 'show', f'{head}:{source}')
+        if not content.strip():
+            raise ValueError(f'required standards page empty: {source}')
+        if source not in existing:
+            result.append({'source': source, 'content': content})
+            existing.add(source)
+    return result
+
+
+WIKI_RULES_SOURCE = 'wiki rules naming diff symbols'
+_SYMBOL = re.compile(r'[A-Za-z_][A-Za-z0-9_]*(?:[a-z0-9][A-Z]|_)[A-Za-z0-9_]*')
+
+
+def _wiki_rules(cwd, head, diff):
+    """Wiki bullets at HEAD that name an identifier added by the diff, cited as wiki/<page>.md:<line>."""
+    added = '\n'.join(line[1:] for line in diff.splitlines() if line.startswith('+') and not line.startswith('+++'))
+    symbols = {token for token in _SYMBOL.findall(added) if len(token) >= 6}
+    if not symbols:
+        return None
+    pages = [path for path in _git(cwd, 'ls-tree', '-r', '--name-only', head, '--', 'wiki').splitlines()
+             if path.endswith('.md') and path != 'wiki/Home.md']
+    rules = []
+    for page in pages:
+        for number, line in enumerate(_git(cwd, 'show', f'{head}:{page}').split('\n'), 1):
+            if line.lstrip().startswith('- ') and symbols & set(_SYMBOL.findall(line)):
+                rules.append(f'{page}:{number} {line.strip()}')
+    return '\n'.join(rules) or None
+
+
+def prepare_review(request):
+    if not isinstance(request, dict) or not all(
+        key in request for key in ('cwd', 'base_ref', 'spec', 'standards')
+    ):
+        raise ValueError('request must contain cwd, base_ref, spec and standards')
+    for key in ('cwd', 'base_ref'):
+        if not isinstance(request[key], str) or not request[key].strip():
+            raise ValueError(f'{key} must be a non-empty string')
+    if request['spec'] is not None:
+        _source(request['spec'])
+    if not isinstance(request['standards'], list):
+        raise ValueError('standards must be a list')
+    for standard in request['standards']:
+        _source(standard)
+    if 'model' in request:
+        raise ValueError('model is chosen by the review graph, not the request')
+
+    cwd = request['cwd']
+    _clean(cwd)
+    base = _git(cwd, 'rev-parse', '--verify', '--end-of-options', request['base_ref'] + '^{commit}').strip()
+    head = _git(cwd, 'rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}').strip()
+    merge_base = _git(cwd, 'merge-base', base, head).strip()
+    if merge_base != base:
+        raise ValueError(f'HEAD does not contain accepted base: head={head} base={base} merge_base={merge_base}')
+    diff = _git(cwd, 'diff', '--no-ext-diff', merge_base, head, '--')
+    if not diff:
+        raise ValueError('review diff is empty')
+    changed_lines = sum(int(added) + int(deleted) for added, deleted, *_ in (
+        row.split('\t') for row in _git(cwd, 'diff', '--no-ext-diff', '--numstat', merge_base, head, '--').splitlines())
+        if added.isdigit() and deleted.isdigit())
+    profile = _repo_profile(cwd)
+    effort = review_effort(request.get('effort'),
+                           _git(cwd, 'diff', '--name-only', merge_base, head, '--').splitlines(), changed_lines)
+    request = copy.deepcopy(request)
+    request['standards'] = _routed_standards(cwd, head, base, request['standards'])
+    prepared = {
+        'identity': {'base': base, 'merge_base': merge_base, 'head': head},
+        'effort': effort,
+        'reviewer': _reviewer(effort, standards_pass_count(changed_lines)),
+        'checklist': _checklist(profile),
+        'request': copy.deepcopy(request),
+        'diff': diff,
+        'commits': _git(cwd, 'log', f'{base}..{head}', '--oneline'),
+        'spec_status': 'skipped' if request['spec'] is None else 'provided',
+        'standards_passes': standards_pass_count(changed_lines),
+        'wiki_rules': _wiki_rules(cwd, head, diff),
+    }
+    verify_identity(prepared)
+    return prepared
+
+
+def verify_identity(prepared):
+    try:
+        cwd = prepared['request']['cwd']
+        head = prepared['identity']['head']
+    except (KeyError, TypeError) as exc:
+        raise ValueError('invalid prepared review') from exc
+    _clean(cwd)
+    if _git(cwd, 'rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}').strip() != head:
+        raise ValueError('HEAD changed since review preparation')
+
+
+def validate_axis_result(axis, job, response):
+    def nonempty(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if not nonempty(axis) or not isinstance(job, dict) or not isinstance(response, dict):
+        raise ValueError('invalid axis result input')
+    answers = response.get('answers')
+    if answers is None:
+        raise ValueError(response.get('error') or 'no answers returned')
+    if (not isinstance(answers, dict) or answers.get('axis') != axis
+            or not nonempty(answers.get('summary')) or not isinstance(answers.get('findings'), list)
+            or not isinstance(answers.get('coverage'), dict)):
+        raise ValueError('invalid result answers')
+    for finding in answers['findings']:
+        if not isinstance(finding, dict) or any(
+            not nonempty(finding.get(key))
+            for key in ('path', 'title', 'problem', 'why_it_matters', 'fix_guidance')
+        ):
+            raise ValueError('invalid finding text')
+        line = finding.get('line')
+        if type(line) is not int or line <= 0 or finding.get('severity') not in (
+            'critical', 'high', 'medium', 'low'
+        ):
+            raise ValueError('invalid finding location or severity')
+        evidence = finding.get('evidence')
+        if not isinstance(evidence, list) or not evidence or any(
+            not isinstance(item, str) or not re.fullmatch(r'.+:([1-9][0-9]*)', item)
+            or not item.rsplit(':', 1)[0].strip() for item in evidence
+        ):
+            raise ValueError('invalid finding evidence')
+    return copy.deepcopy({
+        'axis': axis, 'status': 'complete', 'summary': answers['summary'],
+        'body': answers.get('body', answers['summary']), 'findings': answers['findings'],
+        'coverage': answers['coverage'], 'requested': copy.deepcopy(job.get('requested')),
+        'observed': {'models': [], 'effort': None}, 'telemetry_status': 'unavailable',
+        'run_id': response.get('run_id'), 'raw': response,
+    })
+
+
+_STANDARDS = '''Review all changes against the supplied documented standards. Cite the source and rule for each documented-standard violation. A documented repo standard overrides the baseline; baseline smells are labelled heuristics and judgement calls, not hard violations. Exclude mechanical checks enforced by tooling. Report every problem you find in this one pass; do not stop at the first or the most severe ones. The source "wiki rules naming diff symbols" lists repo rules that name identifiers this diff adds; check each against the code and cite it by its wiki/<page>.md:<line>. For every changed request, job, lock or async flow also answer: what happens when two requests run concurrently; what work runs while a lock or transaction is held, and does it reach outside it (a second pool connection, network, another lock); what a long async step can find stale when it finishes (edited input, replaced records); what happens when a response is lost and the request is retried; and how terminal failure states (failed, cancelled, expired) are recovered. Hunt regressions this change causes; do not retell the diff. Trace every changed path to its real callers and user scenarios. Check the happy path and the relevant failures: offline and slow network, timeouts, cancellation, re-entry and late responses. For UI, check that one loading state does not block the whole screen and that Back and independent actions keep working. For a media player, check that sound, the first frame and errors belong to the current clip after a source change. For a gradual rollout, check both cohorts, old configs and the flag turned off. Check permissions, migrations and races with particular care. Report a regression only with its concrete trigger (state, inputs, order of events) and visible consequence. A source named "review checklist <repo>" lists failure classes earlier human reviews of this repo found; walk every class that applies to a changed path. When the task lists findings of earlier rounds, re-verify each against the code at HEAD: a fix can be partial or open a neighbouring case, and a closed review thread does not prove the bug is fixed. On a delta review check the delta and the paths it touches, not the whole change again. Inspect these Fowler smells and apply the indicated guidance where warranted:
+- Mysterious Name: a name does not reveal what a function, variable or type does or holds; rename it, or reconsider a murky design.
+- Duplicated Code: the same logic shape recurs in changed hunks or files; extract and share it.
+- Feature Envy: a method uses another object's data more than its own; move it to that object.
+- Data Clumps: fields or parameters repeatedly travel together; bundle them into a type.
+- Primitive Obsession: a primitive represents a domain concept deserving a type; introduce a small type.
+- Repeated Switches: the same type-based switch or if cascade recurs; use polymorphism or a shared map.
+- Shotgun Surgery: one logical change requires scattered edits; gather related changes into a module.
+- Divergent Change: a module changes for unrelated reasons; split it by reason to change.
+- Speculative Generality: abstractions, parameters or hooks anticipate needs absent from the spec; remove or inline them.
+- Message Chains: long navigation exposes the caller to dependencies; hide it behind a method on the first object.
+- Middle Man: a class or function mostly delegates; remove it and call the target directly.
+- Refused Bequest: a subclass or implementer ignores or overrides most inherited behavior; replace inheritance with composition.'''
+_SPEC = '''Review the supplied spec against the diff for missing, partial and wrong requirements and unrequested behavior. Supply actual spec-line evidence for each finding, including relevant implementation evidence. Distinguish absent requirements from unsupported inferences.'''
+_COMMON = '''Write the answers as one JSON object to the answers file named in your task: {"axis": "<axis>", "summary": "...", "findings": [...], "coverage": {...}}. coverage is a JSON object (for example {"files": [...], "rules": [...]}), never a list. Cite every source line as `<source>:<line>` using the line numbers in `numbered_sources` (for example `PR body:12`), and code as `<path>:<line>`. Each finding must include path, positive integer line, severity (critical, high, medium or low; critical = P0 crash, data loss or security hole; high = P1 broken core flow; medium = P2 a real user-visible regression in a reachable scenario; low = P3 minor or docs), title, problem, why_it_matters, fix_guidance and a nonempty evidence array of source:line references. Preserve full detail and all findings. Change no repository files; the answers file is the only file you write.'''
+
+
+def _run(args):
+    process = subprocess.run(args, text=True, capture_output=True, timeout=120, check=False)
+    return process.stdout + process.stderr
+
+
+def assert_review_graph_pinned(run=_run, graph=EFFORT_GRAPHS['high'], effort='high', required=('review', 'judge')):
+    pin = {**REVIEW_MODEL, 'reasoningLevel': effort}
+    exported = run(['bb', 'graph-studio', 'export', graph])
+    try:
+        nodes = {node.get('id'): node for node in json.loads(exported)['graph']['nodes']}
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f'cannot read the {graph} graph: {exported.strip()[:200]}') from exc
+    wrong = [node_id for node_id in NODE_OF_JOB.values()
+             if (node_id in nodes or node_id in required)
+             and any(nodes.get(node_id, {}).get(key) != value for key, value in pin.items())]
+    if wrong:
+        raise RuntimeError(
+            f'{graph} graph nodes {", ".join(wrong)} must be pinned to '
+            f'{pin["providerId"]} {pin["model"]} reasoning {effort}')
+    return set(nodes)
+
+
+def _launch(args):
+    process = subprocess.run(args, text=True, capture_output=True, timeout=120, check=False)
+    return process.returncode, process.stdout, process.stderr
+
+
+def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seconds=7200,
+                    launch=_launch, capacity_wait_seconds=3600, capacity_retry_seconds=30,
+                    graph=EFFORT_GRAPHS['high'], effort='high'):
+    graph_nodes = assert_review_graph_pinned(
+        run, graph=graph, effort=effort, required={'review', 'judge', *(NODE_OF_JOB[axis] for axis in jobs)})
+    work = Path(work_dir or tempfile.mkdtemp(prefix='code-review-')).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    lines = ['Two-axis code review. Each node reviews exactly one axis (or one independent pass of the standards axis), independently of the others.',
+             'Read your packet file: it holds the pinned diff, commits, standards, spec and your role contract (`role_contract`, `body`).',
+             'Write your answers file exactly as the role contract says, then finish with your verdict field.', '']
+    answers = {}
+    for axis, job in jobs.items():
+        packet = work / f'{axis}.packet.json'
+        packet.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding='utf-8')
+        answers[axis] = work / f'{axis}.answers.json'
+        answers[axis].unlink(missing_ok=True)
+        lines += [f'- {axis} packet: `{packet}` (node `{NODE_OF_JOB[axis]}`)',
+                  f'- {axis} answers: `{answers[axis]}`']
+    for axis, node in NODE_OF_JOB.items():
+        if axis not in jobs and node in graph_nodes:
+            lines.append(f'- node `{node}` has no axis in this review: write no file and answer APPROVE.')
+    command = ['bb', 'graph-studio', 'run', graph, '\n'.join(lines)]
+    admission_deadline = time.monotonic() + capacity_wait_seconds
+    while True:
+        try:
+            code, stdout, stderr = launch(command)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f'review graph did not start: {exc}') from exc
+        match = re.fullmatch(r'Run started: (run_[0-9a-f]{8}-[0-9a-f]{3})', stdout.strip())
+        if code == 0 and match and not stderr.strip():
+            run_id = match.group(1)
+            break
+        capacity = code == 1 and not stdout.strip() and re.fullmatch(
+            r'Graph Studio allows at most \d+ active runs\. Stop a run or wait for it to finish, then retry\.', stderr.strip())
+        if not capacity:
+            raise RuntimeError(f'review graph did not start: exit {code}: {(stdout + stderr).strip()[:500]}')
+        remaining = admission_deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f'review graph did not start: Graph Studio stayed at capacity for {capacity_wait_seconds} s: {stderr.strip()}')
+        wait = min(capacity_retry_seconds, remaining)
+        print(f'Graph Studio at capacity; retrying the review launch in {wait:g} s', file=sys.stderr)
+        time.sleep(wait)
+    deadline = time.monotonic() + timeout_seconds
+    status = 'running'
+    while time.monotonic() < deadline:
+        head = run(['bb', 'graph-studio', 'status', run_id]).splitlines()[:1]
+        status = head[0].split()[1] if head and len(head[0].split()) > 1 else 'unknown'
+        if status not in ('running', 'stopping'):
+            break
+        time.sleep(poll_seconds)
+    replies = {}
+    for axis, path in answers.items():
+        try:
+            replies[axis] = {'answers': json.loads(path.read_text(encoding='utf-8')), 'run_id': run_id}
+        except (OSError, ValueError) as exc:
+            replies[axis] = {'answers': None, 'run_id': run_id,
+                             'error': f'review run {run_id} {status}; no answers in {path}: {exc}'}
+    return replies
+
+
+def _numbered(prepared, axis):
+    request = prepared['request']
+    sources = [request['spec']] if axis == 'spec' else list(request['standards'])
+    if axis == 'standards' and prepared.get('wiki_rules'):
+        sources.append({'source': WIKI_RULES_SOURCE, 'content': prepared['wiki_rules']})
+    if axis == 'standards' and prepared.get('checklist'):
+        sources.append(prepared['checklist'])
+    return {item['source']: [f'{number}: {line}' for number, line in enumerate(item['content'].split('\n'), 1)]
+            for item in sources}
+
+
+def execute_review(prepared, transport=None):
+    prepared = copy.deepcopy(prepared)
+    try:
+        cwd = os.path.realpath(prepared['request']['cwd'])
+        if prepared['effort'] not in EFFORT_GRAPHS or prepared['reviewer'] != _reviewer(prepared['effort'], prepared['standards_passes']):
+            raise ValueError('invalid prepared reviewer settings')
+        if prepared['spec_status'] != ('skipped' if prepared['request']['spec'] is None else 'provided'):
+            raise ValueError('invalid prepared spec status')
+        verify_identity(prepared)
+    except (KeyError, TypeError) as exc:
+        raise ValueError('invalid prepared review') from exc
+
+    axes = {}
+    errors = []
+    names = ['standards']
+    if prepared['spec_status'] == 'skipped':
+        axes['spec'] = {'status': 'skipped', 'reason': 'No spec provided.'}
+    else:
+        names.append('spec')
+    jobs = {axis: {
+        'axis': axis, 'cwd': cwd,
+        'body': f'Review the {axis} axis of the supplied pinned review. {_COMMON}',
+        'role_contract': (_STANDARDS if axis == 'standards' else _SPEC) + '\n' + _COMMON,
+        'numbered_sources': _numbered(prepared, axis),
+        'requested': {'runner': 'graph-studio', 'graph': prepared['reviewer']['graph'],
+                      **REVIEW_MODEL, 'reasoningLevel': prepared['effort']},
+        'packet': {'axis': axis, 'review': copy.deepcopy(prepared)},
+    } for axis in names}
+    pass_names = ['standards'] + [f'standards_{n}' for n in range(2, prepared['standards_passes'] + 1)]
+    for name in pass_names[1:]:
+        jobs[name] = copy.deepcopy(jobs['standards'])
+    transport = transport or graph_transport
+    try:
+        replies = transport(copy.deepcopy(jobs)) or {}
+    except Exception as exc:
+        replies = {}
+        for axis in names:
+            error = f'{axis}: {type(exc).__name__}: {exc}'
+            errors.append(error)
+            axes[axis] = {'axis': axis, 'status': 'blocked', 'error': error, 'raw': None}
+    for axis in names:
+        if axis in axes:
+            continue
+        parts, failed = [], []
+        for name in (pass_names if axis == 'standards' else [axis]):
+            raw = copy.deepcopy(replies.get(name))
+            try:
+                parts.append(validate_axis_result(axis, jobs[name], raw))
+            except Exception as exc:
+                failed.append((f'{name}: {type(exc).__name__}: {exc}', raw))
+        if failed:
+            errors.extend(error for error, _ in failed)
+            axes[axis] = {'axis': axis, 'status': 'blocked', 'error': '; '.join(e for e, _ in failed),
+                          'raw': failed[0][1] if len(failed) == 1 else [raw for _, raw in failed]}
+        elif len(parts) == 1:
+            axes[axis] = parts[0]
+        else:
+            axes[axis] = {**parts[0],
+                          'summary': '\n\n'.join(f'Pass {n}: {part["summary"]}' for n, part in enumerate(parts, 1)),
+                          'body': '\n\n'.join(f'Pass {n}: {part["body"]}' for n, part in enumerate(parts, 1)),
+                          'findings': [finding for part in parts for finding in part['findings']],
+                          'coverage': {'passes': [part['coverage'] for part in parts]},
+                          'raw': [part['raw'] for part in parts]}
+    try:
+        verify_identity(prepared)
+    except (ValueError, OSError) as exc:
+        errors.append(f'identity: {exc}')
+    return {'status': 'blocked' if errors else 'complete', 'prepared': prepared,
+            'axes': axes, 'errors': errors}
+
+
+def main(argv=None, transport=None):
+    parser = argparse.ArgumentParser(description='Review a pinned diff on two independent axes')
+    parser.add_argument('--request-file', required=True)
+    parser.add_argument('--output-dir', required=True)
+    parser.add_argument('--capacity-wait-seconds', type=int, default=3600)
+    try:
+        args = parser.parse_args(argv)
+        if args.capacity_wait_seconds < 0:
+            raise ValueError('--capacity-wait-seconds must be nonnegative')
+        args.request_file = Path(args.request_file).resolve()
+        args.output_dir = Path(args.output_dir).resolve()
+        if os.environ.get('BB_THREAD_STORAGE'):
+            storage = Path(os.environ['BB_THREAD_STORAGE']).resolve()
+            roots = [Path(p).resolve() for p in ('/tmp', '/private/tmp', '/var/folders', tempfile.gettempdir())]
+            for flag, path in (('--request-file', args.request_file), ('--output-dir', args.output_dir)):
+                if not path.is_relative_to(storage) and any(path.is_relative_to(root) for root in roots):
+                    raise ValueError(f'{flag} {path} is in an ephemeral temp directory; keep review inputs and outputs under $BB_THREAD_STORAGE/reports')
+        with open(args.request_file, encoding='utf-8') as stream:
+            request = json.load(stream)
+        prepared = prepare_review(request)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        snapshot = args.output_dir / 'request.json'
+        if args.request_file != snapshot.resolve():
+            with snapshot.open('x', encoding='utf-8') as stream:
+                json.dump(request, stream, ensure_ascii=False, indent=2)
+        if transport is None:
+            transport = lambda jobs: graph_transport(jobs, work_dir=args.output_dir / 'graph-io', capacity_wait_seconds=args.capacity_wait_seconds,
+                                                     graph=prepared['reviewer']['graph'], effort=prepared['effort'])
+        report = execute_review(prepared, transport=transport)
+        output_path = Path(__file__).resolve().with_name('review_output.py')
+        spec = importlib.util.spec_from_file_location('_code_review_output', output_path)
+        output = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(output)
+        paths = output.write_report(report, args.output_dir)
+    except (ValueError, OSError, TypeError) as exc:
+        print(f'Review failed: {exc}', file=sys.stderr)
+        return 1
+    print(f"Review {report['status']}: {paths['report']} {paths['summary']}")
+    return 0 if report['status'] == 'complete' else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
