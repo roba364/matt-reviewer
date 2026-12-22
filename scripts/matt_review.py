@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 STANDARD_FILES = ('AGENTS.md', 'CLAUDE.md', 'CODING_STANDARDS.md', 'CONTRIBUTING.md')
@@ -73,10 +74,23 @@ def reply_pending(comments, reviews, app_login, head):
 
 def brief(repo, pr, key, previous, last, same_head=False):
     lines = [f'Ревью pull request {repo}#{pr}' + (f' по задаче {key}.' if key else '.'),
-             'Пиши summary и все текстовые поля находок (title, problem, why_it_matters, fix_guidance) '
+             'Пиши summary и все текстовые поля находок (title, problem, why_it_matters, cause, fix_guidance, verify) '
              'на русском языке; пути, идентификаторы и код оставляй как есть.',
-             'Каждая находка будет inline-комментарием в PR: problem — что не так, why_it_matters — '
-             'последствия, fix_guidance — как исправить.']
+             '', 'Каждая находка станет inline-комментарием в PR с секциями «Проблема», «Причина», «Исправление», '
+             '«Проверка». К обязательным полям находки добавь cause и verify:',
+             '- problem: одно предложение: при каком условии (состояние, ввод, порядок событий) что ломается; '
+             'без разбора кода.',
+             '- why_it_matters: одно предложение: что из-за этого увидит пользователь или вызывающий код. '
+             'Печатается сразу после problem в той же секции, поэтому продолжает его.',
+             '- cause: механизм ошибки и место в коде.',
+             '- fix_guidance: что сделать.',
+             '- verify: как убедиться, что исправлено: тест, команда или сценарий с ожидаемым результатом.',
+             'Пиши кратко и простыми словами: 1–2 предложения на секцию, одна мысль на предложение, каждый факт '
+             'в одном поле, ссылки на строки — в evidence. Перед записью ответа сократи каждое поле, которое '
+             'длиннее. Полнота ревью — это все находки, их условия '
+             'срабатывания и evidence, а не длина текста.',
+             '', 'В coverage.not_checked запиши список: не больше трёх коротких строк на русском о самом важном для '
+             'этого PR, что проверить не удалось. То, что код, сборка и тесты не запускались, публикуется и так.']
     if same_head:
         lines += ['', f'HEAD не изменился с прошлого ревью ({last}): автор ответил в тредах, не меняя код. '
                   'Это раунд по ответам: перепроверь только находки прошлых раундов с учётом ответов, '
@@ -118,33 +132,45 @@ def _findings(report):
     return result
 
 
+def _severity(f):
+    return SEVERITY.get(f['severity'], f['severity'])
+
+
 def comment_body(label, f):
+    # The first line is the finding's name in the next rounds, see previous_findings.
     evidence = ', '.join(f'`{e}`' for e in f.get('evidence') or [])
-    return (f"**{SEVERITY.get(f['severity'], f['severity'])} · {label}: {f['title']}**\n\n"
-            f"**Проблема.** {f['problem']}\n\n"
-            f"**Последствия.** {f['why_it_matters']}\n\n"
-            f"**Исправление.** {f['fix_guidance']}"
-            + (f'\n\nОснование: {evidence}' if evidence else ''))
+    sections = (('🐛 Проблема', f"{f['problem'].strip()} {f['why_it_matters'].strip()}"), ('🔍 Причина', f.get('cause')),
+                ('🔧 Исправление', f['fix_guidance']), ('✅ Проверка', f.get('verify')))
+    return '\n\n'.join([f"**{_severity(f)} · {label}: {f['title']}**"]
+                       + [f'## {name}\n{text.strip()}' for name, text in sections if isinstance(text, str) and text.strip()]
+                       + ([f'Основание: {evidence}'] if evidence else []))
 
 
 def _repeat(label, f):
     """One line for a finding that already has a thread; the problem text only answers the author's reply there."""
     old = f['repeats']
     where = f"[тред]({old['url']})" if old.get('url') else 'тред прошлого раунда'
-    return (f"- **{SEVERITY.get(f['severity'], f['severity'])} · {label}: {f['title']}** — `{f['path']}:{f['line']}`, {where}"
+    return (f"- **{_severity(f)} · {label}: {f['title']}** — `{f['path']}:{f['line']}`, {where}"
             + (f"\n  {' '.join(f['problem'].split())}" if old.get('answered') else ''))
 
 
-def _summary(report):
-    merged = (report.get('merge') or {}).get('summary')
-    if merged:
-        return merged
-    parts = []
+def _check(report, partial=False):
+    """The "Проверка" section: which axes read the diff and what stays unchecked."""
+    read, unchecked = [], ['Код, сборка и тесты не запускались.']
     for axis, label in AXES:
         data = report.get('axes', {}).get(axis) or {}
-        if (data.get('status') == 'complete' or data.get('incomplete')) and data.get('summary'):
-            parts.append(f"**{label}.** {data['summary']}")
-    return '\n\n'.join(parts)
+        if data.get('status') == 'skipped':
+            unchecked.append(f'{label}: задача для PR не найдена.')
+            continue
+        read.append(label)
+        coverage = data.get('coverage') or {}
+        # Every pass names the same gaps in its own words, so one list per axis is published; review.json keeps all.
+        lists = [part.get('not_checked') for part in coverage.get('passes') or [coverage]]
+        unchecked += next(([' '.join(i.split()) for i in items if isinstance(i, str)]
+                           for items in lists if isinstance(items, list) and items), [])
+    return ('## ✅ Проверка\n' + ('⚠️ Проверен не весь diff: находок может быть больше.\n\n' if partial else '')
+            + f"Diff прочитан по осям: {', '.join(read)}.\n\nНе проверено:\n"
+            + '\n'.join(f'- {item}' for item in dict.fromkeys(unchecked) if item))
 
 
 def _only_incomplete(report):
@@ -165,27 +191,30 @@ def decide(report, head, inline=True):
     if english:
         return {'outcome': 'blocked', 'count': len(found), 'payload': None,
                 'reason': f'находки не на русском: {len(english)} из {len(found)}'}
-    summary = _summary(report)
     if not found:
         return {'outcome': 'approve', 'count': 0, 'reason': '',
                 'payload': {'commit_id': head, 'event': 'APPROVE',
-                            'body': '**Matt review: замечаний нет.**' + (f'\n\n{summary}' if summary else '')}}
+                            'body': f'## 🧾 Что\nЗамечаний нет.\n\n{_check(report)}'}}
     repeated = [(label, f) for label, f in found if f.get('repeats')]
     new = [(label, f) for label, f in found if not f.get('repeats')]
-    body = f'**Matt review: замечаний — {len(found)}.** Merge заблокирован до исправления.' + (
-        f' Новых — {len(new)}, не исправлено с прошлых раундов — {len(repeated)}.' if repeated else '') + (
-        '\n\n⚠️ Повторы не объединены: одна проблема может встретиться несколько раз.'
-        if (report.get('merge') or {}).get('status') == 'failed' else '') + (
-        '\n\n⚠️ Проверен не весь diff: находок может быть больше.' if partial else '') + (
-        f'\n\n{summary}' if summary else '') + (
-        '\n\n**Не исправлено с прошлых раундов:**\n\n' + '\n'.join(_repeat(label, f) for label, f in repeated)
-        if repeated else '')
+    by_severity = Counter(_severity(f) for _, f in found)
+    counts = ', '.join(f'{name}: {by_severity[name]}' for name in SEVERITY.values() if by_severity[name])
+    top = sorted((f for _, f in new), key=lambda f: list(SEVERITY).index(f['severity']))[:3]
+    reasons = ['Главное, что мешает merge:\n' + '\n'.join(f"- {_severity(f)} · {f['title']}" for f in top)] if top else []
+    if repeated:
+        reasons.append('Не исправлено с прошлых раундов:\n' + '\n'.join(_repeat(label, f) for label, f in repeated))
+    body = '\n\n'.join(filter(None, [
+        f'## 🧾 Что\nЗамечаний: {len(found)} ({counts}). Merge заблокирован до исправления.' + (
+            f' Новых: {len(new)}, не исправлено с прошлых раундов: {len(repeated)}.' if repeated else ''),
+        '⚠️ Повторы не объединены: одна проблема может встретиться несколько раз.'
+        if (report.get('merge') or {}).get('status') == 'failed' else '',
+        '## 🎯 Зачем\n' + '\n\n'.join(reasons), _check(report, partial)]))
     payload = {'commit_id': head, 'event': 'REQUEST_CHANGES', 'body': body}
     if inline:
         payload['comments'] = [{'path': f['path'], 'line': f['line'], 'side': 'RIGHT', 'body': comment_body(label, f)}
                                for label, f in new]
     elif new:
-        payload['body'] += '\n\n' + '\n\n---\n\n'.join(
+        payload['body'] += '\n\n---\n\n' + '\n\n---\n\n'.join(
             f"`{f['path']}:{f['line']}`\n\n{comment_body(label, f)}" for label, f in new)
     return {'outcome': 'changes', 'count': len(found), 'payload': payload, 'reason': ''}
 

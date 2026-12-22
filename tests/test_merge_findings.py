@@ -107,8 +107,10 @@ class Publish(unittest.TestCase):
         self.assertIn('Новая', d['payload']['comments'][0]['body'])
         self.assertIn(THREAD['url'], d['payload']['body'])
         self.assertNotIn('Проблема Старая', d['payload']['body'])
-        self.assertIn('Общий итог.', d['payload']['body'])
-        self.assertNotIn('Итог standards', d['payload']['body'])
+        self.assertIn('Новых: 1, не исправлено с прошлых раундов: 1.', d['payload']['body'])
+        self.assertEqual(d['payload']['body'].count('Старая'), 1)
+        for retelling in ('Общий итог.', 'Итог standards'):
+            self.assertNotIn(retelling, d['payload']['body'])
 
     def test_an_answered_thread_gets_the_reason_in_the_body(self):
         d = mr.decide(self.report({**finding('Старая'), 'repeats': {**THREAD, 'answered': True}}), 'h1', inline=False)

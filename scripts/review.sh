@@ -120,7 +120,7 @@ fetch() { GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=
 fetch "$base" "$head" 2>/dev/null || fetch "$base"
 
 if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
-  jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "**Matt review:** изменений в коде нет."}' >"$run/payload.json"
+  jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "## 🧾 Что\nЗамечаний нет: изменений в коде нет.\n\n## ✅ Проверка\nDiff с базовой веткой пустой."}' >"$run/payload.json"
   publish_review
   status success "Замечаний нет"
   finished=1

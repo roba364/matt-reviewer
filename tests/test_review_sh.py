@@ -1,3 +1,4 @@
+import json
 import re
 import subprocess
 import unittest
@@ -38,6 +39,13 @@ class ReviewShTest(unittest.TestCase):
         # A handled failure already posted its own status; cleanup must not overwrite it.
         handled = subprocess.run([BASH, "-c", prelude + 'status error "no report"; exit 1'], capture_output=True, text=True)
         self.assertEqual((handled.returncode, handled.stdout), (1, "status error\n"))
+
+    def test_an_empty_diff_is_approved_in_the_review_template(self):
+        command = re.search(r'jq -n --arg sha "\$head" .*?(?= >"\$run/payload\.json")', self.text, re.S).group(0)
+        out = subprocess.run([BASH, "-c", f"head=h1; {command}"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), {
+            "commit_id": "h1", "event": "APPROVE",
+            "body": "## 🧾 Что\nЗамечаний нет: изменений в коде нет.\n\n## ✅ Проверка\nDiff с базовой веткой пустой."})
 
     def test_every_successful_exit_after_the_cleanup_trap_marks_the_run_finished(self):
         body = self.text.split("\ntrap cleanup EXIT\n", 1)[1]

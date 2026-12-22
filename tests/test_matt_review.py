@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,23 @@ import matt_review as mr  # noqa: E402
 
 RU = {'path': 'a.sh', 'line': 3, 'severity': 'high', 'title': 'Падает на пробеле',
       'problem': 'Путь с пробелом режется.', 'why_it_matters': 'Ссылка считается битой.',
-      'fix_guidance': 'Взять путь в кавычки.', 'evidence': ['a.sh:3']}
+      'fix_guidance': 'Взять путь в кавычки.', 'evidence': ['a.sh:3'],
+      'cause': 'В `a.sh:3` переменная без кавычек.', 'verify': 'Запустить с путём `a b`.'}
+COMMENT = '''**P1 · Стандарты: Падает на пробеле**
+
+## 🐛 Проблема
+Путь с пробелом режется. Ссылка считается битой.
+
+## 🔍 Причина
+В `a.sh:3` переменная без кавычек.
+
+## 🔧 Исправление
+Взять путь в кавычки.
+
+## ✅ Проверка
+Запустить с путём `a b`.
+
+Основание: `a.sh:3`'''
 
 
 def report(status='complete', standards=None, spec=None):
@@ -107,17 +124,52 @@ class Decide(unittest.TestCase):
         p = d['payload']
         self.assertEqual(p['event'], 'REQUEST_CHANGES')
         self.assertEqual([(c['path'], c['line'], c['side']) for c in p['comments']], [('a.sh', 3, 'RIGHT'), ('a.sh', 9, 'RIGHT')])
-        body = p['comments'][0]['body']
-        for part in ('Падает на пробеле', 'Путь с пробелом режется.', 'Ссылка считается битой.', 'Взять путь в кавычки.'):
-            self.assertIn(part, body)
-        self.assertLess(body.index('Проблема'), body.index('Последствия'))
-        self.assertLess(body.index('Последствия'), body.index('Исправление'))
+        self.assertEqual(p['comments'][0]['body'], COMMENT)
 
     def test_body_fallback_lists_findings_without_comments(self):
         d = mr.decide(report(standards=[RU]), 'h1', inline=False)
         self.assertNotIn('comments', d['payload'])
         self.assertIn('a.sh:3', d['payload']['body'])
-        self.assertIn('Взять путь в кавычки.', d['payload']['body'])
+        self.assertIn(COMMENT, d['payload']['body'])
+
+    def test_a_finding_without_cause_or_check_is_published_without_these_sections(self):
+        bare = {k: v for k, v in RU.items() if k != 'cause'}
+        body = mr.decide(report(standards=[dict(bare, verify=' ')]), 'h1')['payload']['comments'][0]['body']
+        self.assertEqual(re.findall('^## (.+)$', body, re.M), ['🐛 Проблема', '🔧 Исправление'])
+
+    def test_review_body_gives_the_verdict_its_reasons_and_what_was_not_checked(self):
+        data = report(standards=[dict(RU, title=f'Мелочь {n}', severity='low') for n in range(3)] + [RU])
+        data['axes']['standards']['summary'] = 'Pass 1: длинный пересказ.\n\nPass 2: он же.'
+        data['axes']['standards']['coverage'] = {'passes': [{}, {'not_checked': ['Копии не сверялись с upstream.', 'Права не видны.']},
+                                                            {'not_checked': ['Те же копии другими словами.']}]}
+        self.assertEqual(mr.decide(data, 'h1')['payload']['body'], '''## 🧾 Что
+Замечаний: 4 (P1: 1, P3: 3). Merge заблокирован до исправления.
+
+## 🎯 Зачем
+Главное, что мешает merge:
+- P1 · Падает на пробеле
+- P3 · Мелочь 0
+- P3 · Мелочь 1
+
+## ✅ Проверка
+Diff прочитан по осям: Стандарты.
+
+Не проверено:
+- Код, сборка и тесты не запускались.
+- Копии не сверялись с upstream.
+- Права не видны.
+- Спецификация: задача для PR не найдена.''')
+
+    def test_approve_has_the_verdict_and_the_check_without_reasons(self):
+        spec = {'axis': 'spec', 'status': 'complete', 'summary': 'Всё есть.', 'findings': [], 'coverage': {'not_checked': 'не список'}}
+        self.assertEqual(mr.decide(report(spec=spec), 'h1')['payload']['body'], '''## 🧾 Что
+Замечаний нет.
+
+## ✅ Проверка
+Diff прочитан по осям: Стандарты, Спецификация.
+
+Не проверено:
+- Код, сборка и тесты не запускались.''')
 
     def test_blocked_report_is_not_published(self):
         d = mr.decide(report(status='blocked'), 'h1')
@@ -189,6 +241,10 @@ class Previous(unittest.TestCase):
         self.assertIn('Ответ roba364: Отклоняю: вне задачи', text)
         self.assertIn('`b.sh:7`', text)
 
+    def test_reads_the_title_from_a_comment_in_the_new_format(self):
+        text = mr.previous_findings([dict(COMMENTS[0], body=COMMENT)], APP)
+        self.assertEqual(text, '- `a.sh:3` — **P1 · Стандарты: Падает на пробеле**')
+
     def test_reply_pending_after_last_app_review(self):
         self.assertTrue(mr.reply_pending(COMMENTS, REVIEWS, APP, 'h1'))
         later = [dict(REVIEWS[0], submitted_at='2026-12-20T10:06:00Z')]
@@ -196,6 +252,11 @@ class Previous(unittest.TestCase):
 
 
 class Brief(unittest.TestCase):
+    def test_asks_for_the_fields_of_the_comment_template_and_short_text(self):
+        text = mr.brief('r/x', 1, None, '', None)
+        for word in ('cause', 'verify', 'coverage.not_checked', '1–2 предложения', 'не больше трёх'):
+            self.assertIn(word, text)
+
     def test_previous_findings_ask_to_weigh_replies(self):
         text = mr.brief('r/x', 1, None, '- old', 'abc', same_head=False)
         self.assertIn('ответ', text.lower())
