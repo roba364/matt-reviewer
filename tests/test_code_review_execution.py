@@ -101,6 +101,13 @@ class CodeReviewExecution(unittest.TestCase):
         self.assertNotEqual(jobs['standards']['role_contract'], jobs['spec']['role_contract'])
         self.assertEqual(before, (self.file.read_bytes(), git(self.repo, 'ls-files', '--stage'), git(self.repo, 'rev-parse', 'HEAD')))
 
+    def test_e1b_a_change_during_the_merge_does_not_block_a_finished_review(self):
+        def merge(job):
+            self.file.write_text('edited later\n', encoding='utf-8')
+            return {'answers': {'summary': 's', 'groups': [[1, 2]], 'repeats': []}}
+        result = self.module.execute_review(self.prepare(), transport=reply, merge=merge)
+        self.assertEqual((result['status'], result['merge']['after']), ('complete', 1))
+
     def test_e2_missing_spec_is_skipped_with_reason(self):
         calls = []
         def transport(jobs):

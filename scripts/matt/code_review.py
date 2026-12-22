@@ -28,7 +28,9 @@ LARGE_DIFF_PASSES = 3
 NODE_OF_JOB = {'standards': 'review', **{f'standards_{n}': f'review_{n}' for n in range(2, LARGE_DIFF_PASSES + 1)},
                'spec': 'judge', 'merge': 'review'}
 # One small node merges the findings of all reviewers; it needs neither the spec node nor the extra passes.
-MERGE_GRAPH = {'graph': EFFORT_GRAPHS['medium'] + '-nospec', 'effort': 'medium'}
+MERGE_GRAPH = {'graph': EFFORT_GRAPHS['medium'] + '-nospec', 'effort': 'medium', 'timeout_seconds': 600}
+MERGE_CAPACITY_WAIT = 300
+MERGE_RETRY_WITHIN = 120  # a slow failure (timeout, no free slot) is not retried: the finished review is waiting
 
 
 def standards_pass_count(changed_lines):
@@ -503,7 +505,10 @@ def merge_findings(axes, cwd, previous, merge):
         'summaries': [axis['summary'] for axis in axes.values() if axis.get('summary')],
         'findings': [{'id': number, 'axis': axis, **finding} for number, (axis, finding) in enumerate(entries, 1)],
         'previous': [{'id': number, **finding} for number, finding in enumerate(previous, 1)]}}
-    for _ in range(2):
+    started = time.monotonic()
+    for attempt in range(2):
+        if attempt and time.monotonic() - started > MERGE_RETRY_WITHIN:
+            continue
         try:
             groups, repeats, summary = _validate_merge(merge(copy.deepcopy(job)), len(entries), len(previous))
             break
@@ -605,11 +610,12 @@ def execute_review(prepared, transport=None, merge=None):
         if axes[axis].get('incomplete'):
             errors.append(f"{axis}: {axes[axis]['incomplete']}")
             axes[axis] = {**axes[axis], 'status': 'blocked', 'error': axes[axis]['incomplete']}
-    merged = merge_findings(axes, cwd, prepared['request'].get('previous') or [], merge) if merge else None
     try:
         verify_identity(prepared)
     except (ValueError, OSError) as exc:
         errors.append(f'identity: {exc}')
+    # After the identity check: the merge compares texts, so a later change of the checkout does not matter.
+    merged = merge_findings(axes, cwd, prepared['request'].get('previous') or [], merge) if merge else None
     return {'status': 'blocked' if errors else 'complete', 'prepared': prepared,
             'axes': axes, 'errors': errors, **({'merge': merged} if merged else {})}
 
@@ -641,8 +647,8 @@ def main(argv=None, transport=None):
                 json.dump(request, stream, ensure_ascii=False, indent=2)
         merge = None
         if transport is None:
-            merge = lambda job: graph_transport({'merge': job}, work_dir=args.output_dir / 'graph-io' / 'merge', timeout_seconds=1800,
-                                                capacity_wait_seconds=args.capacity_wait_seconds, **MERGE_GRAPH)['merge']
+            merge = lambda job: graph_transport({'merge': job}, work_dir=args.output_dir / 'graph-io' / 'merge',
+                                                capacity_wait_seconds=min(args.capacity_wait_seconds, MERGE_CAPACITY_WAIT), **MERGE_GRAPH)['merge']
             transport = lambda jobs: graph_transport(jobs, work_dir=args.output_dir / 'graph-io', capacity_wait_seconds=args.capacity_wait_seconds,
                                                      graph=prepared['reviewer']['graph'], effort=prepared['effort'])
         report = execute_review(prepared, transport=transport, merge=merge)

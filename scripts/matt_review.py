@@ -54,12 +54,13 @@ def previous_findings(comments, app_login):
     return '\n'.join(lines)
 
 
-def previous_threads(comments, app_login):
-    """The same findings for the merge step, which links a repeated finding to its thread instead of opening a new one."""
+def previous_threads(comments, app_login, resolved=()):
+    """The same findings for the merge step, which links a repeated finding to its thread instead of opening a new one.
+    A resolved thread is left out: a problem that came back needs a new, visible thread."""
     answered = {c.get('in_reply_to_id') for c in comments if c['user']['login'] != app_login}
     return [{'path': c['path'], 'line': c.get('line') or c.get('original_line'), 'url': c.get('html_url'),
              'answered': c['id'] in answered, 'text': c['body'].strip()[:1500]}
-            for c in comments if c['user']['login'] == app_login and not c.get('in_reply_to_id')]
+            for c in comments if c['user']['login'] == app_login and not c.get('in_reply_to_id') and c['id'] not in resolved]
 
 
 def reply_pending(comments, reviews, app_login, head):
@@ -205,6 +206,7 @@ def main(argv=None):
     prev = sub.add_parser('previous')
     for name in ('--comments', '--reviews', '--app', '--head', '--out', '--threads-out'):
         prev.add_argument(name, required=True)
+    prev.add_argument('--resolved')
     pub = sub.add_parser('publish')
     for name in ('--report', '--head', '--out'):
         pub.add_argument(name, required=True)
@@ -224,7 +226,8 @@ def main(argv=None):
         comments = json.loads(Path(args.comments).read_text(encoding='utf-8'))
         reviews = json.loads(Path(args.reviews).read_text(encoding='utf-8'))
         Path(args.out).write_text(previous_findings(comments, args.app), encoding='utf-8')
-        Path(args.threads_out).write_text(json.dumps(previous_threads(comments, args.app), ensure_ascii=False), encoding='utf-8')
+        resolved = json.loads(Path(args.resolved).read_text(encoding='utf-8') or '[]') if args.resolved else []
+        Path(args.threads_out).write_text(json.dumps(previous_threads(comments, args.app, resolved), ensure_ascii=False), encoding='utf-8')
         print('reply' if reply_pending(comments, reviews, args.app, args.head) else 'none')
         return 0
     report = json.loads(Path(args.report).read_text(encoding='utf-8'))

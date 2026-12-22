@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / 'scripts'), str(ROOT / 'scripts' / 'matt')]
@@ -65,6 +66,14 @@ class Merge(unittest.TestCase):
         self.assertEqual((record['status'], record['after']), ('complete', 1))
 
 
+    def test_a_slow_failure_is_not_retried(self):
+        calls = []
+        with patch.object(runner.time, 'monotonic', side_effect=[0, 700]):
+            record = runner.merge_findings(axes([finding('А'), finding('Б')]), '/wt', [],
+                                           lambda job: calls.append(1) or {'answers': None, 'error': 'timed out'})
+        self.assertEqual((len(calls), record['status'], record['error']), (1, 'failed', 'ValueError: timed out'))
+
+
 class GraphMerge(unittest.TestCase):
     def test_the_merge_job_is_assigned_to_the_review_node(self):
         started = []
@@ -122,6 +131,7 @@ class Publish(unittest.TestCase):
                     {'id': 2, 'user': {'login': 'me'}, 'in_reply_to_id': 1, 'body': 'нет'}]
         self.assertEqual(mr.previous_threads(comments, 'app[bot]'),
                          [{'path': 'a.sh', 'line': 3, 'url': 'u1', 'answered': True, 'text': 'старое'}])
+        self.assertEqual(mr.previous_threads(comments, 'app[bot]', [1]), [])
 
 
 class PublishOnce(unittest.TestCase):

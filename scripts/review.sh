@@ -71,8 +71,17 @@ meta=$(mktemp -d)
 trap 'rm -rf "$meta"' EXIT
 fetch_reviews >"$meta/reviews.json"
 gh api --paginate "repos/$repo/pulls/$pr/comments?per_page=100" | jq -s add >"$meta/comments.json"
+# First comments of the resolved threads; without them every earlier thread counts as open.
+# shellcheck disable=SC2016
+gh api graphql --paginate -f owner="${repo%%/*}" -f name="${repo#*/}" -F pr="$pr" -f query='
+  query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) {
+    repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+      reviewThreads(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor } nodes { isResolved comments(first: 1) { nodes { databaseId } } } } } } }' \
+  | jq -s '[.[].data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved) | .comments.nodes[0].databaseId]' \
+  >"$meta/resolved.json" || echo '[]' >"$meta/resolved.json"
 pending_reply=$(python3 "$here/matt_review.py" previous --comments "$meta/comments.json" --reviews "$meta/reviews.json" \
-  --app "$app_login" --head "$head" --out "$meta/previous.md" --threads-out "$meta/threads.json")
+  --app "$app_login" --head "$head" --out "$meta/previous.md" --threads-out "$meta/threads.json" --resolved "$meta/resolved.json")
 # A reply in a review thread re-runs the review only when it came after the app's last review of this head.
 if [ "${EVENT_NAME:-pull_request}" = pull_request_review_comment ] && [ "$pending_reply" != reply ]; then
   echo "No reply after the last review of $head; nothing to do."
