@@ -35,7 +35,11 @@ def render_summary(report, artifact_path):
     reviewer = prepared.get('reviewer', {})
     statuses = {'complete': 'завершено', 'blocked': 'заблокировано', 'skipped': 'пропущено'}
     findings_count = sum(len(axis.get('findings', [])) for axis in axes.values())
-    lines = ['## 🎯 Главное', '', f"Статус: {statuses.get(report.get('status'), report.get('status', 'неизвестен'))}; находок: {findings_count}.", '', '## 🎯 Цель и границы', '']
+    lines = ['## 🎯 Главное', '', f"Статус: {statuses.get(report.get('status'), report.get('status', 'неизвестен'))}; находок: {findings_count}" + ("; покрытие неполное: ноль находок не значит чисто." if any(ax.get('incomplete') for ax in axes.values()) else "."), '']
+    behind = prepared.get('base_behind') or {}
+    if behind.get('commits'):
+        lines.extend([f"⚠️ Ветка отстаёт от {behind['ref']} на {behind['commits']} коммит(ов): смёржи {behind['ref']} до раунда, который открывает ship, иначе понадобится ещё раунд.", ''])
+    lines.extend(['## 🎯 Цель и границы', ''])
     for label, value in [('Repo', request.get('cwd')), ('Base ref', request.get('base_ref')), ('Spec', ', '.join(_sources(request.get('spec')))), ('Standards', ', '.join(_sources(request.get('standards')))), ('Коммиты', '; '.join(f'{label}: {value}' for label, value in [('Base', identity.get('base')), ('Head', identity.get('head')), ('Merge base', identity.get('merge_base'))] if value))]:
         if value:
             lines.append(f'- {label}: {_short(value, 250)}')
@@ -45,20 +49,20 @@ def render_summary(report, artifact_path):
         axis = axes[name]
         lines.extend([f'### {label}', ''])
         if axis['status'] != 'complete':
-            reason = axis.get('reason') or axis.get('summary') or axis.get('body') or 'причина не указана'
+            reason = axis.get('reason') or axis.get('error') or axis.get('summary') or axis.get('body') or 'причина не указана'
             lines.append(f"{statuses.get(axis['status'], axis['status'])}: {_short(reason, 250)}")
             if axis['status'] == 'blocked':
                 blocked.append(f'{label}: {_short(reason, 250)}')
-        elif not axis.get('findings'):
+        if axis['status'] == 'complete' and not axis.get('findings'):
             lines.append('Находок нет.')
         else:
-            for finding in axis['findings'][:5]:
+            for finding in (axis.get('findings') or [])[:5]:
                 lines.append(f"- **{_short(finding.get('severity', 'unknown'), 80)} — {_short(finding.get('title', 'Без названия'), 500)}** — {_short(finding.get('path', 'неизвестный файл'), 500)}:{finding.get('line', '?')}")
                 for key, caption in (('problem', 'Проблема'), ('why_it_matters', 'Последствия'), ('fix_guidance', 'Исправление'), ('evidence', 'Доказательства')):
                     value = finding.get(key)
                     if value:
                         lines.append(f'  - {caption}: {_short(_readable(value), 1000)}')
-            omitted = len(axis['findings']) - 5
+            omitted = len(axis.get('findings') or []) - 5
             if omitted > 0:
                 lines.append(f'Ещё находок: {omitted} — [полный отчёт](<{artifact_path}>).')
         lines.append('')

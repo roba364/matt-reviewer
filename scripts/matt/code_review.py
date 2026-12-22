@@ -1,5 +1,6 @@
 import argparse
 import copy
+import fcntl
 import importlib.util
 import json
 import os
@@ -17,8 +18,11 @@ SMALL_DIFF_LINES = 80
 SMALL_DIFF_FILES = 3
 _TEST_PATH = r'(?:__tests__/|[.](?:test|spec)[.])'
 _NON_CODE_PATH = r'(?:[.](?:md|txt)$|^wiki/|^docs/)'
-# A repo has a profile when review_checklists/<repo name>.md exists.
-PROFILES = tuple(sorted(p.stem for p in Path(__file__).with_name('review_checklists').glob('*.md') if p.stem != 'README'))
+# This repository is public: checklists and wiki routes of private projects stay on the machine, in PRIVATE_HOME.
+PRIVATE_HOME = Path(os.environ.get('MATT_REVIEWER_HOME') or '~/.codex-review').expanduser()
+CHECKLISTS = {path.stem: path for folder in (Path(__file__).with_name('review_checklists'), PRIVATE_HOME / 'review_checklists')
+              for path in sorted(folder.glob('*.md')) if path.stem != 'README'}
+ROUTES = PRIVATE_HOME / 'standards_routes.json'
 LARGE_DIFF_LINES = 1500
 LARGE_DIFF_PASSES = 3
 NODE_OF_JOB = {'standards': 'review', **{f'standards_{n}': f'review_{n}' for n in range(2, LARGE_DIFF_PASSES + 1)},
@@ -52,14 +56,18 @@ def _source(value):
         raise ValueError('source and content must be non-empty strings')
 
 
-def _reviewer(effort, standards_passes=1):
-    graph = EFFORT_GRAPHS[effort] + ('-large' if standards_passes > 1 else '')
+def _reviewer(effort, standards_passes=1, spec=True):
+    graph = EFFORT_GRAPHS[effort] + ('-large' if standards_passes > 1 else '') + ('' if spec else '-nospec')
     return {'runner': 'graph-studio', 'graph': graph, 'read_only': True}
+
+
+def _routes():
+    return json.loads(ROUTES.read_text(encoding='utf-8')) if ROUTES.is_file() else {}
 
 
 def _repo_profile(cwd):
     remotes = _git(cwd, 'config', '--get-regexp', r'^remote\..*\.url$') if _git(cwd, 'remote').strip() else ''
-    for profile in PROFILES:
+    for profile in sorted({*CHECKLISTS, *_routes()}):
         if any(re.search(rf'[:/]{re.escape(profile)}(?:\.git)?$', line.split()[-1]) for line in remotes.splitlines()):
             return profile
     return None
@@ -78,15 +86,15 @@ def review_effort(requested, paths, changed_lines):
 
 
 def _checklist(profile):
-    path = Path(__file__).with_name('review_checklists') / f'{profile}.md' if profile else None
-    if path is None or not path.is_file():
+    path = CHECKLISTS.get(profile)
+    if path is None:
         return None
     return {'source': f'review checklist {profile}', 'content': path.read_text(encoding='utf-8')}
 
 
 def _routed_standards(cwd, head, base, explicit):
     # Routing is personal policy; wiki contents always come from the reviewed HEAD.
-    routes = json.loads(Path(__file__).with_name('standards_routes.json').read_text()).get(_repo_profile(cwd))
+    routes = _routes().get(_repo_profile(cwd))
     if not routes:
         return explicit
     paths = _git(cwd, 'diff', '--name-only', base, head, '--').splitlines()
@@ -134,6 +142,61 @@ def _wiki_rules(cwd, head, diff):
     return '\n'.join(rules) or None
 
 
+def _pr_base(cwd):
+    try:
+        out = subprocess.run(['gh', 'pr', 'view', '--json', 'baseRefName', '-q', '.baseRefName'], cwd=cwd,
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    name = out.stdout.strip()
+    return f'origin/{name}' if out.returncode == 0 and name else None
+
+
+def _nearest_long_lived(cwd, head):
+    """Without a PR: the long-lived remote branch (no '/' in its name) the branch was cut from,
+    i.e. the one with the fewest HEAD-only commits, then the least behind, then origin/HEAD;
+    never the branch's own upstream."""
+    try:
+        refs = _git(cwd, 'for-each-ref', '--format=%(refname:short)', 'refs/remotes/origin').split()
+    except ValueError:
+        return None
+    try:
+        default = _git(cwd, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD').strip()
+    except ValueError:
+        default = ''
+    try:
+        own_upstream = _git(cwd, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}').strip()
+    except ValueError:
+        own_upstream = ''
+    best = None
+    for ref in refs:
+        name = ref.split('/', 1)[1] if '/' in ref else ''
+        if not name or '/' in name or name == 'HEAD' or ref == own_upstream:
+            continue
+        try:
+            own = int(_git(cwd, 'rev-list', '--count', f'{ref}..{head}').strip())
+            behind = int(_git(cwd, 'rev-list', '--count', f'{head}..{ref}').strip())
+        except ValueError:
+            continue
+        key = (own, behind, ref != default)
+        if best is None or key < best[0]:
+            best = (key, ref)
+    return best[1] if best else None
+
+
+def _base_behind(cwd, head, upstream=None):
+    """Advisory only: how far HEAD is behind its PR base; never blocks the review."""
+    candidates = [upstream] if isinstance(upstream, str) and upstream.strip() else [_pr_base(cwd)]
+    if not candidates[0]:
+        candidates = [_nearest_long_lived(cwd, head)]
+        if not candidates[0]:
+            return None
+    try:
+        return {'ref': candidates[0], 'commits': int(_git(cwd, 'rev-list', '--count', f'{head}..{candidates[0]}').strip())}
+    except ValueError:
+        return None
+
+
 def prepare_review(request):
     if not isinstance(request, dict) or not all(
         key in request for key in ('cwd', 'base_ref', 'spec', 'standards')
@@ -150,11 +213,18 @@ def prepare_review(request):
         _source(standard)
     if 'model' in request:
         raise ValueError('model is chosen by the review graph, not the request')
+    if request.get('checklist') is not None:
+        # A frozen checklist copy (checklist backtest) replaces the repo profile file for this review.
+        _source(request['checklist'])
+        if not request['checklist']['source'].startswith('review checklist '):
+            raise ValueError('checklist source must start with "review checklist "')
 
     cwd = request['cwd']
     _clean(cwd)
     base = _git(cwd, 'rev-parse', '--verify', '--end-of-options', request['base_ref'] + '^{commit}').strip()
     head = _git(cwd, 'rev-parse', '--verify', '--end-of-options', 'HEAD^{commit}').strip()
+    if request.get('expected_head') is not None and request['expected_head'] != head:
+        raise ValueError(f'HEAD {head} is not the expected head {request["expected_head"]}')
     merge_base = _git(cwd, 'merge-base', base, head).strip()
     if merge_base != base:
         raise ValueError(f'HEAD does not contain accepted base: head={head} base={base} merge_base={merge_base}')
@@ -172,8 +242,8 @@ def prepare_review(request):
     prepared = {
         'identity': {'base': base, 'merge_base': merge_base, 'head': head},
         'effort': effort,
-        'reviewer': _reviewer(effort, standards_pass_count(changed_lines)),
-        'checklist': _checklist(profile),
+        'reviewer': _reviewer(effort, standards_pass_count(changed_lines), request['spec'] is not None),
+        'checklist': copy.deepcopy(request['checklist']) if request.get('checklist') is not None else _checklist(profile),
         'request': copy.deepcopy(request),
         'diff': diff,
         'commits': _git(cwd, 'log', f'{base}..{head}', '--oneline'),
@@ -181,6 +251,9 @@ def prepare_review(request):
         'standards_passes': standards_pass_count(changed_lines),
         'wiki_rules': _wiki_rules(cwd, head, diff),
     }
+    behind = _base_behind(cwd, head, request.get('upstream_base'))
+    if behind:
+        prepared['base_behind'] = behind
     verify_identity(prepared)
     return prepared
 
@@ -209,6 +282,10 @@ def validate_axis_result(axis, job, response):
             or not nonempty(answers.get('summary')) or not isinstance(answers.get('findings'), list)
             or not isinstance(answers.get('coverage'), dict)):
         raise ValueError('invalid result answers')
+    incomplete = None
+    if answers['coverage'].get('complete') is False or re.match(r'\s*BLOCK(?:ED)?(?![A-Za-z])', answers['summary']):
+        uncovered = answers['coverage'].get('uncovered') or answers['coverage'].get('missing') or []
+        incomplete = ('blocked: incomplete coverage' + (f' (uncovered: {", ".join(map(str, uncovered))[:300]})' if uncovered else ''))
     for finding in answers['findings']:
         if not isinstance(finding, dict) or any(
             not nonempty(finding.get(key))
@@ -231,7 +308,7 @@ def validate_axis_result(axis, job, response):
         'body': answers.get('body', answers['summary']), 'findings': answers['findings'],
         'coverage': answers['coverage'], 'requested': copy.deepcopy(job.get('requested')),
         'observed': {'models': [], 'effort': None}, 'telemetry_status': 'unavailable',
-        'run_id': response.get('run_id'), 'raw': response,
+        'run_id': response.get('run_id'), 'raw': response, 'incomplete': incomplete,
     })
 
 
@@ -249,7 +326,7 @@ _STANDARDS = '''Review all changes against the supplied documented standards. Ci
 - Middle Man: a class or function mostly delegates; remove it and call the target directly.
 - Refused Bequest: a subclass or implementer ignores or overrides most inherited behavior; replace inheritance with composition.'''
 _SPEC = '''Review the supplied spec against the diff for missing, partial and wrong requirements and unrequested behavior. Supply actual spec-line evidence for each finding, including relevant implementation evidence. Distinguish absent requirements from unsupported inferences.'''
-_COMMON = '''Write the answers as one JSON object to the answers file named in your task: {"axis": "<axis>", "summary": "...", "findings": [...], "coverage": {...}}. coverage is a JSON object (for example {"files": [...], "rules": [...]}), never a list. Cite every source line as `<source>:<line>` using the line numbers in `numbered_sources` (for example `PR body:12`), and code as `<path>:<line>`. Each finding must include path, positive integer line, severity (critical, high, medium or low; critical = P0 crash, data loss or security hole; high = P1 broken core flow; medium = P2 a real user-visible regression in a reachable scenario; low = P3 minor or docs), title, problem, why_it_matters, fix_guidance and a nonempty evidence array of source:line references. Preserve full detail and all findings. Change no repository files; the answers file is the only file you write.'''
+_COMMON = '''Write the answers as one JSON object to the answers file named in your task: {"axis": "<axis>", "summary": "...", "findings": [...], "coverage": {...}}. coverage is a JSON object (for example {"files": [...], "rules": [...]}), never a list; when you could not review the whole diff, set "complete": false and list the files in "uncovered" (the axis is then blocked, not clean). Cite every source line as `<source>:<line>` using the line numbers in `numbered_sources` (for example `PR body:12`), and code as `<path>:<line>`. Each finding must include path, positive integer line, severity (critical, high, medium or low; critical = P0 crash, data loss or security hole; high = P1 broken core flow; medium = P2 a real user-visible regression in a reachable scenario; low = P3 minor or docs), title, problem, why_it_matters, fix_guidance and a nonempty evidence array of source:line references. Preserve full detail and all findings. Change no repository files; the answers file is the only file you write.'''
 
 
 def _run(args):
@@ -257,7 +334,7 @@ def _run(args):
     return process.stdout + process.stderr
 
 
-def assert_review_graph_pinned(run=_run, graph=EFFORT_GRAPHS['high'], effort='high', required=('review', 'judge')):
+def assert_review_graph_pinned(run=_run, graph=EFFORT_GRAPHS['high'], effort='high', required=('review',)):
     pin = {**REVIEW_MODEL, 'reasoningLevel': effort}
     exported = run(['bb', 'graph-studio', 'export', graph])
     try:
@@ -274,18 +351,40 @@ def assert_review_graph_pinned(run=_run, graph=EFFORT_GRAPHS['high'], effort='hi
     return set(nodes)
 
 
-def _launch(args):
-    process = subprocess.run(args, text=True, capture_output=True, timeout=120, check=False)
-    return process.returncode, process.stdout, process.stderr
+def _durable_launch(work):
+    """Launch whose answer outlives this process: the bb child writes to launch.out/launch.err and holds
+    the inherited lock on launch.lock until it exits, so a caller that lost this process can wait for the launch
+    and read the run ID Graph Studio printed."""
+    def launch(args):
+        fd = os.open(work / 'launch.lock', os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            with open(work / 'launch.out', 'w', encoding='utf-8') as out, open(work / 'launch.err', 'w', encoding='utf-8') as err:
+                process = subprocess.Popen(args, text=True, stdout=out, stderr=err, pass_fds=(fd,))
+                try:
+                    code = process.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
+            return code, (work / 'launch.out').read_text(encoding='utf-8'), (work / 'launch.err').read_text(encoding='utf-8')
+        finally:
+            os.close(fd)
+    return launch
+
+
+# Graph Studio run states after which no node reads the worktree any more.
+GRAPH_FINISHED = ('done', 'completed', 'failed', 'stopped', 'cancelled')
 
 
 def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seconds=7200,
-                    launch=_launch, capacity_wait_seconds=3600, capacity_retry_seconds=30,
+                    launch=None, capacity_wait_seconds=3600, capacity_retry_seconds=30,
                     graph=EFFORT_GRAPHS['high'], effort='high'):
     graph_nodes = assert_review_graph_pinned(
-        run, graph=graph, effort=effort, required={'review', 'judge', *(NODE_OF_JOB[axis] for axis in jobs)})
+        run, graph=graph, effort=effort, required={'review', *(NODE_OF_JOB[axis] for axis in jobs)})
     work = Path(work_dir or tempfile.mkdtemp(prefix='code-review-')).resolve()
     work.mkdir(parents=True, exist_ok=True)
+    launch = launch or _durable_launch(work)
     lines = ['Two-axis code review. Each node reviews exactly one axis (or one independent pass of the standards axis), independently of the others.',
              'Read your packet file: it holds the pinned diff, commits, standards, spec and your role contract (`role_contract`, `body`).',
              'Write your answers file exactly as the role contract says, then finish with your verdict field.', '']
@@ -301,6 +400,10 @@ def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seco
         if axis not in jobs and node in graph_nodes:
             lines.append(f'- node `{node}` has no axis in this review: write no file and answer APPROVE.')
     command = ['bb', 'graph-studio', 'run', graph, '\n'.join(lines)]
+    # Written before the launch: Graph Studio may accept the graph and this process die before it saves the run ID.
+    # A caller that lost this process then reads the run ID from launch.out (see _durable_launch).
+    (work / 'run.json').unlink(missing_ok=True)
+    (work / 'launch.json').write_text(json.dumps({'graph': graph, 'pid': os.getpid()}), encoding='utf-8')
     admission_deadline = time.monotonic() + capacity_wait_seconds
     while True:
         try:
@@ -310,6 +413,8 @@ def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seco
         match = re.fullmatch(r'Run started: (run_[0-9a-f]{8}-[0-9a-f]{3})', stdout.strip())
         if code == 0 and match and not stderr.strip():
             run_id = match.group(1)
+            # Lets a caller that lost this process tell whether the graph still reads the worktree.
+            (work / 'run.json').write_text(json.dumps({'run_id': run_id}), encoding='utf-8')
             break
         capacity = code == 1 and not stdout.strip() and re.fullmatch(
             r'Graph Studio allows at most \d+ active runs\. Stop a run or wait for it to finish, then retry\.', stderr.strip())
@@ -324,13 +429,19 @@ def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seco
     deadline = time.monotonic() + timeout_seconds
     status = 'running'
     while time.monotonic() < deadline:
+        # An unreadable status (failed query, other output) is not an end of the run: keep waiting.
         head = run(['bb', 'graph-studio', 'status', run_id]).splitlines()[:1]
-        status = head[0].split()[1] if head and len(head[0].split()) > 1 else 'unknown'
-        if status not in ('running', 'stopping'):
+        match = re.match(rf'{re.escape(run_id)}\s+(\w+)', head[0]) if head else None
+        status = match.group(1) if match else 'unknown'
+        if status in GRAPH_FINISHED:
             break
         time.sleep(poll_seconds)
     replies = {}
     for axis, path in answers.items():
+        if status not in GRAPH_FINISHED:
+            replies[axis] = {'answers': None, 'run_id': run_id,
+                             'error': f'review run {run_id} {status}: not confirmed finished within {timeout_seconds} s'}
+            continue
         try:
             replies[axis] = {'answers': json.loads(path.read_text(encoding='utf-8')), 'run_id': run_id}
         except (OSError, ValueError) as exc:
@@ -354,7 +465,8 @@ def execute_review(prepared, transport=None):
     prepared = copy.deepcopy(prepared)
     try:
         cwd = os.path.realpath(prepared['request']['cwd'])
-        if prepared['effort'] not in EFFORT_GRAPHS or prepared['reviewer'] != _reviewer(prepared['effort'], prepared['standards_passes']):
+        if prepared['effort'] not in EFFORT_GRAPHS or prepared['reviewer'] != _reviewer(
+                prepared['effort'], prepared['standards_passes'], prepared['request']['spec'] is not None):
             raise ValueError('invalid prepared reviewer settings')
         if prepared['spec_status'] != ('skipped' if prepared['request']['spec'] is None else 'provided'):
             raise ValueError('invalid prepared spec status')
@@ -412,7 +524,11 @@ def execute_review(prepared, transport=None):
                           'body': '\n\n'.join(f'Pass {n}: {part["body"]}' for n, part in enumerate(parts, 1)),
                           'findings': [finding for part in parts for finding in part['findings']],
                           'coverage': {'passes': [part['coverage'] for part in parts]},
-                          'raw': [part['raw'] for part in parts]}
+                          'raw': [part['raw'] for part in parts],
+                          'incomplete': '; '.join(p['incomplete'] for p in parts if p.get('incomplete')) or None}
+        if axes[axis].get('incomplete'):
+            errors.append(f"{axis}: {axes[axis]['incomplete']}")
+            axes[axis] = {**axes[axis], 'status': 'blocked', 'error': axes[axis]['incomplete']}
     try:
         verify_identity(prepared)
     except (ValueError, OSError) as exc:

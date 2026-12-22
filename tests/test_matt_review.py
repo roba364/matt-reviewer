@@ -125,6 +125,16 @@ class Decide(unittest.TestCase):
         self.assertIsNone(d['payload'])
         self.assertIn('boom', d['reason'])
 
+    def test_incomplete_review_publishes_findings_but_never_approves(self):
+        def incomplete(findings, errors=('standards: blocked: incomplete coverage',)):
+            axis = {'axis': 'standards', 'status': 'blocked', 'incomplete': 'blocked: incomplete coverage', 'summary': 'Часть.', 'findings': findings}
+            return {'status': 'blocked', 'errors': list(errors), 'axes': {'standards': axis, 'spec': {'status': 'skipped'}}}
+        d = mr.decide(incomplete([RU]), 'h1')
+        self.assertEqual((d['outcome'], d['count'], d['payload']['event']), ('changes', 1, 'REQUEST_CHANGES'))
+        self.assertIn('не весь diff', d['payload']['body'])
+        self.assertEqual(mr.decide(incomplete([]), 'h1')['outcome'], 'blocked')
+        self.assertEqual(mr.decide(incomplete([RU], ('standards: x', 'HEAD moved')), 'h1')['outcome'], 'blocked')
+
     def test_english_finding_blocks(self):
         en = dict(RU, title='Breaks on space', problem='Path is cut.', why_it_matters='Link is broken.',
                   fix_guidance='Quote it.')

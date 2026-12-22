@@ -13,10 +13,11 @@ Matt Pocock code review для pull request'ов личных репозитор
 
 ## Где менять поведение
 
-Этот репозиторий — единственный источник ревью PR: push в `main` действует со следующего ревью во всех подключённых репозиториях. Копии в `~/actions-runners/*/_work/_actions/` — кеш раннеров, их не правят.
+Этот репозиторий — единственный источник ревью, и PR, и `/matt-code-review` внутри BB (он запускает `scripts/matt/code_review.py` из `~/Desktop/dev/matt-reviewer`, поэтому видит правки сразу, без push). Для PR push в `main` действует со следующего ревью во всех подключённых репозиториях. Копии в `~/actions-runners/*/_work/_actions/` — кеш раннеров, их не правят.
 
 - Что искать (критерии Standards и Spec): `_STANDARDS`, `_SPEC`, `_COMMON` в `scripts/matt/code_review.py`.
-- Чек-лист отдельного репозитория: `scripts/matt/review_checklists/<имя репозитория>.md`.
+- Чек-лист отдельного репозитория: `scripts/matt/review_checklists/<имя репозитория>.md`. Для закрытых проектов — `~/.codex-review/review_checklists/<имя репозитория>.md` на Mac: он важнее одноимённого из репозитория и в git не попадает.
+- Какие страницы wiki обязательны для каких путей: `~/.codex-review/standards_routes.json`, тоже только на Mac.
 - Модель, effort и инструменты ревьюера: `scripts/claude_review.py`.
 - Язык, повторные раунды, ответы автора, approve или request changes: `scripts/matt_review.py`.
 - Статусы, лимит ревью на коммит, публикация: `scripts/review.sh`.

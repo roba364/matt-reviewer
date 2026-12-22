@@ -103,7 +103,7 @@ def _findings(report):
     result = []
     for axis, label in AXES:
         data = report.get('axes', {}).get(axis) or {}
-        if data.get('status') == 'complete':
+        if data.get('status') == 'complete' or data.get('incomplete'):
             result += [(label, f) for f in data.get('findings') or []]
     return result
 
@@ -121,13 +121,21 @@ def _summary(report):
     parts = []
     for axis, label in AXES:
         data = report.get('axes', {}).get(axis) or {}
-        if data.get('status') == 'complete' and data.get('summary'):
+        if (data.get('status') == 'complete' or data.get('incomplete')) and data.get('summary'):
             parts.append(f"**{label}.** {data['summary']}")
     return '\n\n'.join(parts)
 
 
+def _only_incomplete(report):
+    """The report is blocked for one reason only: a reviewer did not cover the whole diff."""
+    blocked = [a for a in report.get('axes', {}).values() if a.get('status') == 'blocked']
+    return bool(blocked) and all(a.get('incomplete') for a in blocked) and len(report.get('errors') or []) == len(blocked)
+
+
 def decide(report, head, inline=True):
-    if report.get('status') != 'complete':
+    # Findings of an incomplete review are still published; without findings it never approves.
+    partial = report.get('status') != 'complete' and _only_incomplete(report) and bool(_findings(report))
+    if report.get('status') != 'complete' and not partial:
         reason = '; '.join(report.get('errors') or []) or f"статус ревью {report.get('status')}"
         return {'outcome': 'blocked', 'count': 0, 'payload': None, 'reason': reason}
     found = _findings(report)
@@ -142,6 +150,7 @@ def decide(report, head, inline=True):
                 'payload': {'commit_id': head, 'event': 'APPROVE',
                             'body': '**Matt review: замечаний нет.**' + (f'\n\n{summary}' if summary else '')}}
     body = f'**Matt review: замечаний — {len(found)}.** Merge заблокирован до исправления.' + (
+        '\n\n⚠️ Проверен не весь diff: находок может быть больше.' if partial else '') + (
         f'\n\n{summary}' if summary else '')
     payload = {'commit_id': head, 'event': 'REQUEST_CHANGES', 'body': body}
     if inline:
