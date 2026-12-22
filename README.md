@@ -5,6 +5,7 @@ Matt Pocock code review для pull request'ов личных репозитор
 Ревью идёт на self-hosted раннере на личном Mac. Разбор делает Matt runner `code_review.py` (подготовка, контракты осей Standards и Spec, проверка ответов, отчёт); ревьюеров запускает `claude -p` (`scripts/claude_review.py`, Claude Opus 5.6, effort medium; только чтение кода и запись файла ответа, без shell и сети), по одному на ось, параллельно. Ревью публикует GitHub App `codex-reviewer-roba364`:
 
 - каждая находка — inline-комментарий на русском: проблема → последствия → исправление;
+- одна проблема — одна находка: повторы между проходами и осями объединяет отдельный шаг той же модели (в `review.json` — поле `merge`, исходные ответы — в `raw`); находка, у которой уже есть тред с прошлого раунда, нового треда не открывает, а попадает в текст ревью со ссылкой на старый;
 - есть находки → `REQUEST_CHANGES` и статус `codex-review` = failure (merge заблокирован);
 - находок нет → `APPROVE` и статус `codex-review` = success;
 - ревью не завершилось (граф упал, находки не на русском) → статус `codex-review` = error, ревью не публикуется.
@@ -18,6 +19,7 @@ Matt Pocock code review для pull request'ов личных репозитор
 - Что искать (критерии Standards и Spec): `_STANDARDS`, `_SPEC`, `_COMMON` в `scripts/matt/code_review.py`.
 - Чек-лист отдельного репозитория: `scripts/matt/review_checklists/<имя репозитория>.md`. Для закрытых проектов — `~/.codex-review/review_checklists/<имя репозитория>.md` на Mac: он важнее одноимённого из репозитория и в git не попадает.
 - Какие страницы wiki обязательны для каких путей: `~/.codex-review/standards_routes.json`, тоже только на Mac.
+- Что считать повтором: `_MERGE` в `scripts/matt/code_review.py`.
 - Модель, effort и инструменты ревьюера: `scripts/claude_review.py`.
 - Язык, повторные раунды, ответы автора, approve или request changes: `scripts/matt_review.py`.
 - Статусы, лимит ревью на коммит, публикация: `scripts/review.sh`.

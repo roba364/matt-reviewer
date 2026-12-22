@@ -17,6 +17,7 @@ from pathlib import Path
 # The Matt runner: review criteria, role contracts, validation, report and per-repo checklists.
 MATT_SCRIPTS = Path(__file__).resolve().parent / 'matt'
 JOB_TIMEOUT = 25 * 60
+MERGE_TIMEOUT = 8 * 60
 CLAUDE_CMD = os.environ.get('CLAUDE_CMD', 'claude')
 REVIEW_MODEL = {'providerId': 'claude-code', 'model': 'claude-opus-5-6'}
 REVIEW_EFFORT = 'medium'
@@ -55,6 +56,12 @@ def claude_transport(jobs, work, model, effort, run=subprocess.run, timeout=JOB_
                   f'The repository checkout at the reviewed HEAD is `{job["cwd"]}`; read the code there and change nothing. '
                   f'Write your answers file `{answers}` exactly as the role contract says; it is the only file you write. '
                   'Follow the task brief, including its language requirement.')
+        if name == 'merge':
+            prompt = (f'You merge duplicate findings of a finished code review. Read the whole packet file `{packet}`, page by page '
+                      'to its last line: it holds the findings and your role contract (`role_contract`). '
+                      'Multi-line texts in it are arrays of lines. '
+                      f'The repository checkout at the reviewed HEAD is `{job["cwd"]}`; change nothing in it. '
+                      f'Write your answers file `{answers}` exactly as the role contract says; it is the only file you write.')
         # No shell, no network, no user settings, hooks or MCP: the diff under review is untrusted input.
         args = [*shlex.split(command or CLAUDE_CMD), '-p', '--model', model, '--effort', effort,
                 '--restricted', '--safe-mode', '--strict-mcp-config', '--no-session-persistence',
@@ -93,7 +100,8 @@ def main(argv=None):
         print(f'Review failed: {exc}', file=sys.stderr)
         return 1
     report = runner.execute_review(prepared, transport=lambda jobs: claude_transport(
-        jobs, out / 'claude-io', REVIEW_MODEL['model'], prepared['effort']))
+        jobs, out / 'claude-io', REVIEW_MODEL['model'], prepared['effort']), merge=lambda job: claude_transport(
+        {'merge': job}, out / 'claude-io', REVIEW_MODEL['model'], prepared['effort'], timeout=MERGE_TIMEOUT)['merge'])
     paths = output.write_report(report, out)
     print(f"Review {report['status']}: {paths['report']}")
     return 0 if report['status'] == 'complete' else 1

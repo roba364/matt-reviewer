@@ -46,25 +46,40 @@ status() { # state description; any state but pending is the run's final word
   [ "$1" = pending ] || final_status=1
   post_status "$1" "$2"
 }
-review() { # json file
-  gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$1" >/dev/null
+reviews_of_head() { # reviews.json: how many reviews of this head the app has published
+  jq --arg me "$app_login" --arg h "$head" '[.[] | select(.user.login == $me and .commit_id == $h)] | length' "$1"
+}
+fetch_reviews() { gh api --paginate "repos/$repo/pulls/$pr/reviews?per_page=100" | jq -s add; }
+# Publishes $run/payload.json once. GitHub can store the review and still answer 5xx or drop the connection,
+# so an unclear failure first checks whether the review is there. 0: published, 1: refused (422), 2: unknown.
+publish_review() {
+  local try
+  for try in 1 2; do
+    gh api -X POST "repos/$repo/pulls/$pr/reviews" --input "$run/payload.json" >/dev/null 2>"$run/post.err" && return 0
+    cat "$run/post.err" >&2
+    if grep -q 'HTTP 422' "$run/post.err"; then return 1; fi
+    sleep "${PUBLISH_CHECK_SECONDS:-10}"
+    fetch_reviews >"$meta/after.json" || return 2
+    if [ "$(reviews_of_head "$meta/after.json")" -gt "$(reviews_of_head "$meta/reviews.json")" ]; then return 0; fi
+  done
+  return 2
 }
 
 # Earlier rounds: the app's reviews and inline findings, with the author's replies under them.
 app_login="${APP_SLUG}[bot]"
 meta=$(mktemp -d)
 trap 'rm -rf "$meta"' EXIT
-gh api --paginate "repos/$repo/pulls/$pr/reviews?per_page=100" | jq -s add >"$meta/reviews.json"
+fetch_reviews >"$meta/reviews.json"
 gh api --paginate "repos/$repo/pulls/$pr/comments?per_page=100" | jq -s add >"$meta/comments.json"
 pending_reply=$(python3 "$here/matt_review.py" previous --comments "$meta/comments.json" --reviews "$meta/reviews.json" \
-  --app "$app_login" --head "$head" --out "$meta/previous.md")
+  --app "$app_login" --head "$head" --out "$meta/previous.md" --threads-out "$meta/threads.json")
 # A reply in a review thread re-runs the review only when it came after the app's last review of this head.
 if [ "${EVENT_NAME:-pull_request}" = pull_request_review_comment ] && [ "$pending_reply" != reply ]; then
   echo "No reply after the last review of $head; nothing to do."
   exit 0
 fi
 # The reviewer and the author may keep disagreeing on one head: after three reviews of it a human decides.
-if [ "$(jq --arg me "$app_login" --arg h "$head" '[.[] | select(.user.login == $me and .commit_id == $h)] | length' "$meta/reviews.json")" -ge 3 ]; then
+if [ "$(reviews_of_head "$meta/reviews.json")" -ge 3 ]; then
   status failure "Спор по находкам на этом коммите: нужно решение человека"
   exit 0
 fi
@@ -97,7 +112,7 @@ fetch "$base" "$head" 2>/dev/null || fetch "$base"
 
 if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
   jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "**Matt review:** изменений в коде нет."}' >"$run/payload.json"
-  review "$run/payload.json"
+  publish_review
   status success "Замечаний нет"
   finished=1
   exit 0
@@ -126,7 +141,7 @@ fi
 
 merge_base=$(git merge-base "origin/$base" "$head")
 python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --base-ref "$merge_base" --repo "$repo" --pr "$pr" \
-  --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
+  --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --threads-file "$meta/threads.json" --last "$last" \
   ${same_head[@]+"${same_head[@]}"} --out "$run/request.json"
 
 python3 "$here/claude_review.py" --request-file "$run/request.json" --output-dir "$run" \
@@ -148,15 +163,20 @@ read -r outcome count reason < <(python3 "$here/matt_review.py" publish --report
   --head "$head" --out "$run/payload.json")
 case "$outcome" in
   approve)
-    review "$run/payload.json"
+    publish_review
     status success "Замечаний нет"
     ;;
   changes)
     # GitHub refuses inline comments on lines outside the diff; then all findings go to the body.
-    if ! review "$run/payload.json" 2>"$run/post.err"; then
+    published=0
+    publish_review || published=$?
+    if [ "$published" = 1 ]; then
       python3 "$here/matt_review.py" publish --report "$run/review.json" --head "$head" \
         --out "$run/payload.json" --body-only >/dev/null
-      review "$run/payload.json"
+      publish_review
+    elif [ "$published" != 0 ]; then
+      status error "GitHub не подтвердил публикацию ревью"
+      exit 1
     fi
     status failure "Замечаний: $count"
     ;;

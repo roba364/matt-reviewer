@@ -54,6 +54,14 @@ def previous_findings(comments, app_login):
     return '\n'.join(lines)
 
 
+def previous_threads(comments, app_login):
+    """The same findings for the merge step, which links a repeated finding to its thread instead of opening a new one."""
+    answered = {c.get('in_reply_to_id') for c in comments if c['user']['login'] != app_login}
+    return [{'path': c['path'], 'line': c.get('line') or c.get('original_line'), 'url': c.get('html_url'),
+             'answered': c['id'] in answered, 'text': c['body'].strip()[:1500]}
+            for c in comments if c['user']['login'] == app_login and not c.get('in_reply_to_id')]
+
+
 def reply_pending(comments, reviews, app_login, head):
     """True when someone other than the app replied in a review thread after the app's last review of head."""
     done = [r['submitted_at'] for r in reviews if r['user']['login'] == app_login and r.get('commit_id') == head]
@@ -104,7 +112,8 @@ def _findings(report):
     for axis, label in AXES:
         data = report.get('axes', {}).get(axis) or {}
         if data.get('status') == 'complete' or data.get('incomplete'):
-            result += [(label, f) for f in data.get('findings') or []]
+            result += [(' и '.join([label] + [other for name, other in AXES if name in f.get('also_in', [])]), f)
+                       for f in data.get('findings') or []]
     return result
 
 
@@ -117,7 +126,18 @@ def comment_body(label, f):
             + (f'\n\nОснование: {evidence}' if evidence else ''))
 
 
+def _repeat(label, f):
+    """One line for a finding that already has a thread; the problem text only answers the author's reply there."""
+    old = f['repeats']
+    where = f"[тред]({old['url']})" if old.get('url') else 'тред прошлого раунда'
+    return (f"- **{SEVERITY.get(f['severity'], f['severity'])} · {label}: {f['title']}** — `{f['path']}:{f['line']}`, {where}"
+            + (f"\n  {' '.join(f['problem'].split())}" if old.get('answered') else ''))
+
+
 def _summary(report):
+    merged = (report.get('merge') or {}).get('summary')
+    if merged:
+        return merged
     parts = []
     for axis, label in AXES:
         data = report.get('axes', {}).get(axis) or {}
@@ -149,16 +169,23 @@ def decide(report, head, inline=True):
         return {'outcome': 'approve', 'count': 0, 'reason': '',
                 'payload': {'commit_id': head, 'event': 'APPROVE',
                             'body': '**Matt review: замечаний нет.**' + (f'\n\n{summary}' if summary else '')}}
+    repeated = [(label, f) for label, f in found if f.get('repeats')]
+    new = [(label, f) for label, f in found if not f.get('repeats')]
     body = f'**Matt review: замечаний — {len(found)}.** Merge заблокирован до исправления.' + (
+        f' Новых — {len(new)}, не исправлено с прошлых раундов — {len(repeated)}.' if repeated else '') + (
+        '\n\n⚠️ Повторы не объединены: одна проблема может встретиться несколько раз.'
+        if (report.get('merge') or {}).get('status') == 'failed' else '') + (
         '\n\n⚠️ Проверен не весь diff: находок может быть больше.' if partial else '') + (
-        f'\n\n{summary}' if summary else '')
+        f'\n\n{summary}' if summary else '') + (
+        '\n\n**Не исправлено с прошлых раундов:**\n\n' + '\n'.join(_repeat(label, f) for label, f in repeated)
+        if repeated else '')
     payload = {'commit_id': head, 'event': 'REQUEST_CHANGES', 'body': body}
     if inline:
         payload['comments'] = [{'path': f['path'], 'line': f['line'], 'side': 'RIGHT', 'body': comment_body(label, f)}
-                               for label, f in found]
-    else:
+                               for label, f in new]
+    elif new:
         payload['body'] += '\n\n' + '\n\n---\n\n'.join(
-            f"`{f['path']}:{f['line']}`\n\n{comment_body(label, f)}" for label, f in found)
+            f"`{f['path']}:{f['line']}`\n\n{comment_body(label, f)}" for label, f in new)
     return {'outcome': 'changes', 'count': len(found), 'payload': payload, 'reason': ''}
 
 
@@ -171,11 +198,12 @@ def main(argv=None):
     req.add_argument('--key')
     req.add_argument('--spec-file')
     req.add_argument('--previous-file')
+    req.add_argument('--threads-file')
     req.add_argument('--last')
     req.add_argument('--same-head', action='store_true')
     req.add_argument('--base-ref')
     prev = sub.add_parser('previous')
-    for name in ('--comments', '--reviews', '--app', '--head', '--out'):
+    for name in ('--comments', '--reviews', '--app', '--head', '--out', '--threads-out'):
         prev.add_argument(name, required=True)
     pub = sub.add_parser('publish')
     for name in ('--report', '--head', '--out'):
@@ -189,12 +217,14 @@ def main(argv=None):
                                 args.last or None, args.same_head, args.base_ref or None)
         if args.last and not args.same_head:
             request['delta_diff'] = delta_diff(args.cwd, args.last)
+        request['previous'] = json.loads(read(args.threads_file) or '[]')
         Path(args.out).write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding='utf-8')
         return 0
     if args.cmd == 'previous':
         comments = json.loads(Path(args.comments).read_text(encoding='utf-8'))
         reviews = json.loads(Path(args.reviews).read_text(encoding='utf-8'))
         Path(args.out).write_text(previous_findings(comments, args.app), encoding='utf-8')
+        Path(args.threads_out).write_text(json.dumps(previous_threads(comments, args.app), ensure_ascii=False), encoding='utf-8')
         print('reply' if reply_pending(comments, reviews, args.app, args.head) else 'none')
         return 0
     report = json.loads(Path(args.report).read_text(encoding='utf-8'))

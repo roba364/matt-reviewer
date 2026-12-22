@@ -26,7 +26,9 @@ ROUTES = PRIVATE_HOME / 'standards_routes.json'
 LARGE_DIFF_LINES = 1500
 LARGE_DIFF_PASSES = 3
 NODE_OF_JOB = {'standards': 'review', **{f'standards_{n}': f'review_{n}' for n in range(2, LARGE_DIFF_PASSES + 1)},
-               'spec': 'judge'}
+               'spec': 'judge', 'merge': 'review'}
+# One small node merges the findings of all reviewers; it needs neither the spec node nor the extra passes.
+MERGE_GRAPH = {'graph': EFFORT_GRAPHS['medium'] + '-nospec', 'effort': 'medium'}
 
 
 def standards_pass_count(changed_lines):
@@ -328,6 +330,12 @@ _STANDARDS = '''Review all changes against the supplied documented standards. Ci
 _SPEC = '''Review the supplied spec against the diff for missing, partial and wrong requirements and unrequested behavior. Supply actual spec-line evidence for each finding, including relevant implementation evidence. Distinguish absent requirements from unsupported inferences.'''
 _COMMON = '''Write the answers as one JSON object to the answers file named in your task: {"axis": "<axis>", "summary": "...", "findings": [...], "coverage": {...}}. coverage is a JSON object (for example {"files": [...], "rules": [...]}), never a list; when you could not review the whole diff, set "complete": false and list the files in "uncovered" (the axis is then blocked, not clean). Cite every source line as `<source>:<line>` using the line numbers in `numbered_sources` (for example `PR body:12`), and code as `<path>:<line>`. Each finding must include path, positive integer line, severity (critical, high, medium or low; critical = P0 crash, data loss or security hole; high = P1 broken core flow; medium = P2 a real user-visible regression in a reachable scenario; low = P3 minor or docs), title, problem, why_it_matters, fix_guidance and a nonempty evidence array of source:line references. Preserve full detail and all findings. Change no repository files; the answers file is the only file you write.'''
 
+_MERGE = '''Several independent reviewers reviewed the same change, so the same defect can appear more than once in `packet.findings`, in other words, at another line, with another severity or on another axis. Find those duplicates. You do not review the code, judge, reword, add or drop findings; read the code only when the texts do not settle whether two findings are the same.
+Two findings are duplicates when they describe the same defect: the same faulty behavior with the same cause, so that one fix closes both. The same file, line or topic is not enough: different defects at one line stay separate. When one finding describes several defects and another only one of them, they are duplicates when the fix guidance of the broader one also closes the narrower one; list the broader one first. When you are unsure, compare the fixes: one fix means duplicates, two fixes mean separate findings.
+`packet.previous` lists findings already published in earlier rounds, each with its own open thread. A finding repeats a previous one when it is the same defect by the same rule. A new case that a partial fix opened is not a repeat.
+Compare every finding with every other one, across all axes, before you answer.
+Write one JSON object to the answers file named in your task: {"summary": "...", "groups": [[3, 17, 41]], "repeats": [{"finding": 5, "previous": 2}]}. `groups` lists only groups of two or more duplicate finding ids, the clearest and most complete finding first; an id appears in at most one group. `repeats` maps a finding id to the id of the previous finding it repeats (the latest one when several match). Both are empty arrays when there is nothing to list. `summary` is one short summary of the review without repetition, built only from `packet.summaries`, in their language; do not mention passes or this merge. The answers file is the only file you write.'''
+
 
 def _run(args):
     process = subprocess.run(args, text=True, capture_output=True, timeout=120, check=False)
@@ -385,8 +393,10 @@ def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seco
     work = Path(work_dir or tempfile.mkdtemp(prefix='code-review-')).resolve()
     work.mkdir(parents=True, exist_ok=True)
     launch = launch or _durable_launch(work)
-    lines = ['Two-axis code review. Each node reviews exactly one axis (or one independent pass of the standards axis), independently of the others.',
-             'Read your packet file: it holds the pinned diff, commits, standards, spec and your role contract (`role_contract`, `body`).',
+    lines = (['Merge of duplicate code review findings. Review nothing yourself.',
+              'Read your whole packet file: it holds the findings and your role contract (`role_contract`).'] if 'merge' in jobs else
+             ['Two-axis code review. Each node reviews exactly one axis (or one independent pass of the standards axis), independently of the others.',
+              'Read your packet file: it holds the pinned diff, commits, standards, spec and your role contract (`role_contract`, `body`).']) + [
              'Write your answers file exactly as the role contract says, then finish with your verdict field.', '']
     answers = {}
     for axis, job in jobs.items():
@@ -396,8 +406,9 @@ def graph_transport(jobs, work_dir=None, run=_run, poll_seconds=15, timeout_seco
         answers[axis].unlink(missing_ok=True)
         lines += [f'- {axis} packet: `{packet}` (node `{NODE_OF_JOB[axis]}`)',
                   f'- {axis} answers: `{answers[axis]}`']
-    for axis, node in NODE_OF_JOB.items():
-        if axis not in jobs and node in graph_nodes:
+    used = {NODE_OF_JOB[axis] for axis in jobs}
+    for node in dict.fromkeys(NODE_OF_JOB.values()):
+        if node not in used and node in graph_nodes:
             lines.append(f'- node `{node}` has no axis in this review: write no file and answer APPROVE.')
     command = ['bb', 'graph-studio', 'run', graph, '\n'.join(lines)]
     # Written before the launch: Graph Studio may accept the graph and this process die before it saves the run ID.
@@ -461,7 +472,70 @@ def _numbered(prepared, axis):
             for item in sources}
 
 
-def execute_review(prepared, transport=None):
+def _validate_merge(reply, count, previous_count):
+    answers = (reply or {}).get('answers')
+    if answers is None:
+        raise ValueError((reply or {}).get('error') or 'no answers returned')
+    if not isinstance(answers, dict) or not isinstance(answers.get('summary'), str) or not answers['summary'].strip():
+        raise ValueError('invalid merge answers')
+    groups, repeats = answers.get('groups'), answers.get('repeats')
+    known = lambda value, limit: type(value) is int and 1 <= value <= limit
+    if not isinstance(groups, list) or not all(isinstance(group, list) and len(group) > 1 for group in groups):
+        raise ValueError('invalid merge groups')
+    ids = [item for group in groups for item in group]
+    if not all(known(item, count) for item in ids) or len(set(ids)) != len(ids):
+        raise ValueError('invalid finding ids in merge groups')
+    if not isinstance(repeats, list) or not all(
+            isinstance(item, dict) and known(item.get('finding'), count) and known(item.get('previous'), previous_count)
+            for item in repeats):
+        raise ValueError('invalid merge repeats')
+    return groups, {item['finding']: item['previous'] for item in repeats}, answers['summary']
+
+
+def merge_findings(axes, cwd, previous, merge):
+    """Leave one finding per defect. Wording, line, severity and axis differ between reviewers, so a model groups
+    the findings and this code merges each group: the first finding with the highest severity and all evidence.
+    The complete answers of every reviewer stay in `raw`. Returns the record for the report."""
+    entries = [(axis, finding) for axis in axes for finding in axes[axis].get('findings') or []]
+    if len(entries) < 2 and not (entries and previous):
+        return None
+    job = {'axis': 'merge', 'cwd': cwd, 'role_contract': _MERGE, 'packet': {
+        'summaries': [axis['summary'] for axis in axes.values() if axis.get('summary')],
+        'findings': [{'id': number, 'axis': axis, **finding} for number, (axis, finding) in enumerate(entries, 1)],
+        'previous': [{'id': number, **finding} for number, finding in enumerate(previous, 1)]}}
+    for _ in range(2):
+        try:
+            groups, repeats, summary = _validate_merge(merge(copy.deepcopy(job)), len(entries), len(previous))
+            break
+        except Exception as exc:
+            error = f'{type(exc).__name__}: {exc}'
+    else:
+        # A lost review is worse than a repeated finding: keep them all and say so in the report.
+        return {'status': 'failed', 'error': error, 'before': len(entries), 'after': len(entries)}
+    kept = {number: dict(finding) for number, (_, finding) in enumerate(entries, 1)}
+    order = ['critical', 'high', 'medium', 'low']
+    for group in groups:
+        first, members = kept[group[0]], [entries[number - 1] for number in group]
+        first['severity'] = min((finding['severity'] for _, finding in members), key=order.index)
+        first['evidence'] = list(dict.fromkeys(item for _, finding in members for item in finding['evidence']))
+        also = sorted({axis for axis, _ in members} - {members[0][0]})
+        if also:
+            first['also_in'] = also
+        for number in group[1:]:
+            del kept[number]
+            if number in repeats:
+                repeats.setdefault(group[0], repeats[number])
+    for number, finding in kept.items():
+        if number in repeats:
+            finding['repeats'] = previous[repeats[number] - 1]
+    for axis in axes:
+        if axes[axis].get('findings'):
+            axes[axis]['findings'] = [kept[number] for number, (owner, _) in enumerate(entries, 1)
+                                      if owner == axis and number in kept]
+    return {'status': 'complete', 'before': len(entries), 'after': len(kept), 'groups': groups, 'summary': summary}
+
+
+def execute_review(prepared, transport=None, merge=None):
     prepared = copy.deepcopy(prepared)
     try:
         cwd = os.path.realpath(prepared['request']['cwd'])
@@ -490,6 +564,8 @@ def execute_review(prepared, transport=None):
                       **REVIEW_MODEL, 'reasoningLevel': prepared['effort']},
         'packet': {'axis': axis, 'review': copy.deepcopy(prepared)},
     } for axis in names}
+    for job in jobs.values():
+        job['packet']['review']['request'].pop('previous', None)  # only the merge needs the earlier threads
     pass_names = ['standards'] + [f'standards_{n}' for n in range(2, prepared['standards_passes'] + 1)]
     for name in pass_names[1:]:
         jobs[name] = copy.deepcopy(jobs['standards'])
@@ -529,12 +605,13 @@ def execute_review(prepared, transport=None):
         if axes[axis].get('incomplete'):
             errors.append(f"{axis}: {axes[axis]['incomplete']}")
             axes[axis] = {**axes[axis], 'status': 'blocked', 'error': axes[axis]['incomplete']}
+    merged = merge_findings(axes, cwd, prepared['request'].get('previous') or [], merge) if merge else None
     try:
         verify_identity(prepared)
     except (ValueError, OSError) as exc:
         errors.append(f'identity: {exc}')
     return {'status': 'blocked' if errors else 'complete', 'prepared': prepared,
-            'axes': axes, 'errors': errors}
+            'axes': axes, 'errors': errors, **({'merge': merged} if merged else {})}
 
 
 def main(argv=None, transport=None):
@@ -562,10 +639,13 @@ def main(argv=None, transport=None):
         if args.request_file != snapshot.resolve():
             with snapshot.open('x', encoding='utf-8') as stream:
                 json.dump(request, stream, ensure_ascii=False, indent=2)
+        merge = None
         if transport is None:
+            merge = lambda job: graph_transport({'merge': job}, work_dir=args.output_dir / 'graph-io' / 'merge', timeout_seconds=1800,
+                                                capacity_wait_seconds=args.capacity_wait_seconds, **MERGE_GRAPH)['merge']
             transport = lambda jobs: graph_transport(jobs, work_dir=args.output_dir / 'graph-io', capacity_wait_seconds=args.capacity_wait_seconds,
                                                      graph=prepared['reviewer']['graph'], effort=prepared['effort'])
-        report = execute_review(prepared, transport=transport)
+        report = execute_review(prepared, transport=transport, merge=merge)
         output_path = Path(__file__).resolve().with_name('review_output.py')
         spec = importlib.util.spec_from_file_location('_code_review_output', output_path)
         output = importlib.util.module_from_spec(spec)
