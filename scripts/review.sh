@@ -4,7 +4,7 @@
 # Runs in a checkout of the repository (the action's workflow on a self-hosted runner).
 # Runner-side config in $MATT_REVIEWER_HOME (default ~/.codex-review):
 #   app.env (APP_ID, APP_SLUG), app-key.pem (0600).
-# The reviewers run through `codex exec` (codex_review.py) with the Matt runner's contracts.
+# The reviewers run through `claude -p` (claude_review.py) with the Matt runner's contracts.
 set -euo pipefail
 
 repo=$1 pr=$2 head=$3 base=$4
@@ -16,10 +16,6 @@ status_context=codex-review
 umask 077
 
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
-# Apple silicon: start the native Codex even when python runs under Rosetta.
-if [ -z "${CODEX_CMD:-}" ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
-  export CODEX_CMD="/usr/bin/arch -arm64 codex"
-fi
 # shellcheck source=/dev/null
 . "$conf/app.env" # APP_ID, APP_SLUG; the private key is app-key.pem (0600) next to it
 
@@ -134,7 +130,7 @@ python3 "$here/matt_review.py" request --cwd "$wt" --base "$base" --base-ref "$m
   --key "$key" --spec-file "$run/spec.txt" --previous-file "$run/previous.md" --last "$last" \
   ${same_head[@]+"${same_head[@]}"} --out "$run/request.json"
 
-python3 "$here/codex_review.py" --request-file "$run/request.json" --output-dir "$run" \
+python3 "$here/claude_review.py" --request-file "$run/request.json" --output-dir "$run" \
   >"$run/runner.log" 2>&1 || true
 if [ ! -f "$run/review.json" ]; then
   status error "Matt review не выдал отчёт: $(tail -c 100 "$run/runner.log" | tr '\n' ' ')"

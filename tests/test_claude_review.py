@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
-import codex_review as cr  # noqa: E402
+import claude_review as cr  # noqa: E402
 
 ANSWERS = {'axis': 'standards', 'summary': 'Проверено.', 'findings': [], 'coverage': {'files': ['a.sh']}}
 
@@ -16,51 +16,47 @@ def job(axis='standards'):
 
 
 class Transport(unittest.TestCase):
-    def test_runs_codex_per_job_and_reads_answers(self):
+    def test_runs_claude_per_job_and_reads_answers(self):
         calls = []
 
         def fake(args, input, **kw):
             calls.append((args, input))
-            answers = Path(args[args.index('-C') + 1]) / input.split('answers file `')[1].split('`')[0].split('/')[-1]
+            answers = Path(kw['cwd']) / input.split('answers file `')[1].split('`')[0].split('/')[-1]
             answers.write_text(json.dumps(ANSWERS))
             return subprocess.CompletedProcess(args, 0, 'ok', '')
 
         with tempfile.TemporaryDirectory() as d:
-            replies = cr.codex_transport({'standards': job(), 'spec': job('spec')}, Path(d), 'gpt-6.2-sol', 'high', run=fake)
+            replies = cr.claude_transport({'standards': job(), 'spec': job('spec')}, Path(d), 'claude-opus-5-6', 'medium', run=fake)
             self.assertEqual(set(replies), {'standards', 'spec'})
             self.assertEqual(replies['standards']['answers'], ANSWERS)
             self.assertTrue(Path(d, 'standards.packet.json').is_file())
         args, prompt = calls[0]
-        self.assertEqual(args[:2], ['codex', 'exec'])
-        self.assertIn('gpt-6.2-sol', args)
-        self.assertIn('model_reasoning_effort="high"', args)
-        self.assertIn('workspace-write', args)
+        self.assertEqual(args[:6], ['claude', '-p', '--model', 'claude-opus-5-6', '--effort', 'medium'])
+        self.assertIn('--restricted', args)
+        self.assertEqual(args[args.index('--tools') + 1], 'Read,Grep,Glob,Write')
+        self.assertRegex(args[args.index('--allowedTools') + 1], r'^Read,Grep,Glob,Edit\(//.+/(standards|spec)\.answers\.json\)$')
         self.assertIn('packet.json', prompt)
         self.assertIn('/wt', prompt)
 
-    def test_codex_command_prefix(self):
-        calls = []
-
-        def fake(args, input, **kw):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 1, '', '')
+    def test_packet_has_no_multi_line_strings(self):
+        fake = lambda args, input, **kw: subprocess.CompletedProcess(args, 1, '', '')
         with tempfile.TemporaryDirectory() as d:
-            cr.codex_transport({'standards': job()}, Path(d), 'm', 'high', run=fake,
-                               command='/usr/bin/arch -arm64 codex')
-        self.assertEqual(calls[0][:4], ['/usr/bin/arch', '-arm64', 'codex', 'exec'])
+            cr.claude_transport({'standards': {**job(), 'packet': {'diff': 'a\nb', 'n': [1, 'x']}}}, Path(d), 'm', 'medium', run=fake)
+            packet = json.loads(Path(d, 'standards.packet.json').read_text())
+        self.assertEqual(packet['packet'], {'diff': ['a', 'b'], 'n': [1, 'x']})
 
     def test_missing_answers_is_an_error(self):
         fake = lambda args, input, **kw: subprocess.CompletedProcess(args, 1, '', 'boom')
         with tempfile.TemporaryDirectory() as d:
-            reply = cr.codex_transport({'standards': job()}, Path(d), 'm', 'high', run=fake)['standards']
+            reply = cr.claude_transport({'standards': job()}, Path(d), 'm', 'high', run=fake)['standards']
         self.assertIsNone(reply['answers'])
-        self.assertIn('exit 1', reply['error'])
+        self.assertIn('exit 1: boom', reply['error'])
 
     def test_timeout_is_an_error(self):
         def fake(args, input, **kw):
             raise subprocess.TimeoutExpired(args, kw.get('timeout'))
         with tempfile.TemporaryDirectory() as d:
-            reply = cr.codex_transport({'standards': job()}, Path(d), 'm', 'high', run=fake)['standards']
+            reply = cr.claude_transport({'standards': job()}, Path(d), 'm', 'high', run=fake)['standards']
         self.assertIsNone(reply['answers'])
         self.assertIn('timed out', reply['error'])
 

@@ -2,7 +2,7 @@
 
 Matt Pocock code review для pull request'ов личных репозиториев. Устроен как ClaudeCodeReview: отдельный репозиторий с GitHub Action; в каждом подключённом репо лежит workflow, который вызывает action на создание PR и на каждый push.
 
-Ревью идёт на self-hosted раннере на личном Mac. Разбор делает Matt runner `code_review.py` (подготовка, контракты осей Standards и Spec, проверка ответов, отчёт); ревьюеров запускает `codex exec` (`scripts/codex_review.py`, модель и effort — как у Matt runner), по одному на ось, параллельно. Ревью публикует GitHub App `codex-reviewer-roba364`:
+Ревью идёт на self-hosted раннере на личном Mac. Разбор делает Matt runner `code_review.py` (подготовка, контракты осей Standards и Spec, проверка ответов, отчёт); ревьюеров запускает `claude -p` (`scripts/claude_review.py`, Claude Opus 5.6, effort medium; только чтение кода и запись файла ответа, без shell и сети), по одному на ось, параллельно. Ревью публикует GitHub App `codex-reviewer-roba364`:
 
 - каждая находка — inline-комментарий на русском: проблема → последствия → исправление;
 - есть находки → `REQUEST_CHANGES` и статус `codex-review` = failure (merge заблокирован);
@@ -31,7 +31,7 @@ Matt Pocock code review для pull request'ов личных репозитор
   git -C ~/Desktop/dev/bb-plugin-matt-pocock-canonical archive <commit> scripts/code_review.py scripts/review_output.py scripts/standards_routes.json scripts/review_checklists | tar x -C ~/.codex-review/matt
   ```
 
-Нужен залогиненный `codex` CLI.
+Нужен залогиненный `claude` CLI.
 
 ## Тесты
 
