@@ -18,6 +18,8 @@ jobs:
           || (github.event.comment.in_reply_to_id && github.event.comment.user.type != 'Bot'))
     # A newer push or reply replaces the waiting run of the same kind. The kinds have separate
     # groups: a reply that replaced the run of a push would leave a cancelled check on the head.
+    # Only runs of a push count as checks of the PR, so a replaced reply leaves no trace there.
+    # Reviews of one PR never overlap because the repository has exactly one matt-review runner.
     concurrency:
       group: matt-review-${{ github.event.pull_request.number }}-${{ github.event_name }}
       cancel-in-progress: false
