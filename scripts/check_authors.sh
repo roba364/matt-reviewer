@@ -1,9 +1,10 @@
 #!/bin/bash
 # Fails when a PR commit is not authored and committed by the repository owner:
 # a squash merge turns every other author into a Co-authored-by trailer.
+# Reads them through compare: the job token has contents: read, and pulls/N/commits needs more.
 set -euo pipefail
-repo=$1 pr=$2 owner=${1%%/*}
-bad=$(gh api "repos/$repo/pulls/$pr/commits" --paginate --jq ".[]
+repo=$1 base=$2 head=$3 owner=${1%%/*}
+bad=$(gh api "repos/$repo/compare/$base...$head" --paginate --jq ".commits[]
   | select(.author.login != \"$owner\" or (.committer.login != \"$owner\" and .committer.login != \"web-flow\"))
   | \"\(.sha[0:7]) \(.commit.author.name) <\(.commit.author.email)>\"")
 [ -z "$bad" ] && exit 0

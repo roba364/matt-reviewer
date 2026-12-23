@@ -27,5 +27,6 @@ runs:
       env:
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
-        PR: ${{ github.event.pull_request.number }}
-      run: '"$GITHUB_ACTION_PATH/scripts/check_authors.sh" "$REPO" "$PR"'
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
+      run: '"$GITHUB_ACTION_PATH/scripts/check_authors.sh" "$REPO" "$BASE_REF" "$HEAD_SHA"'

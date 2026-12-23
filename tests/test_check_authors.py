@@ -9,6 +9,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check_authors.sh"
 
 # Stands in for `gh api ... --jq EXPR`: runs EXPR over the fixture commits with the real jq.
 FAKE_GH = """#!/bin/bash
+[ "$2" = repos/owner/repo/compare/main...abc123 ] || exit 2
 while [ $# -gt 0 ]; do [ "$1" = --jq ] && { jq -r "$2" "$FIXTURE"; exit; }; shift; done
 exit 2
 """
@@ -26,9 +27,9 @@ class CheckAuthorsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "gh").write_text(FAKE_GH)
             os.chmod(Path(tmp, "gh"), 0o755)
-            Path(tmp, "commits.json").write_text(json.dumps(commits))
+            Path(tmp, "commits.json").write_text(json.dumps({"commits": commits}))
             env = {**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}", "FIXTURE": str(Path(tmp, "commits.json"))}
-            return subprocess.run(["/bin/bash", str(SCRIPT), "owner/repo", "7"], capture_output=True, text=True, env=env)
+            return subprocess.run(["/bin/bash", str(SCRIPT), "owner/repo", "main", "abc123"], capture_output=True, text=True, env=env)
 
     def test_owner_commits_pass(self):
         run = self.run_check([commit("a", "owner", "owner"), commit("b", "owner", "web-flow")])
