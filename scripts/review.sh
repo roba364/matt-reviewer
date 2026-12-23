@@ -120,7 +120,7 @@ fetch() { GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=
 fetch "$base" "$head" 2>/dev/null || fetch "$base"
 
 if git diff --quiet "$(git merge-base "origin/$base" "$head")" "$head"; then
-  jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "## 🧾 Что\nЗамечаний нет: изменений в коде нет.\n\n## ✅ Проверка\nDiff с базовой веткой пустой."}' >"$run/payload.json"
+  jq -n --arg sha "$head" '{commit_id: $sha, event: "APPROVE", body: "Замечаний нет: изменений в коде нет."}' >"$run/payload.json"
   publish_review
   status success "Замечаний нет"
   finished=1
@@ -169,14 +169,14 @@ if [ "$current" != "$head" ]; then
 fi
 
 read -r outcome count reason < <(python3 "$here/matt_review.py" publish --report "$run/review.json" \
-  --head "$head" --out "$run/payload.json")
+  --head "$head" --cwd "$wt" --base-ref "$merge_base" --out "$run/payload.json")
 case "$outcome" in
   approve)
     publish_review
     status success "Замечаний нет"
     ;;
   changes)
-    # GitHub refuses inline comments on lines outside the diff; then all findings go to the body.
+    # publish keeps the comments on diff lines; if GitHub still refuses them, all findings go to the body.
     published=0
     publish_review || published=$?
     if [ "$published" = 1 ]; then

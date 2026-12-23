@@ -16,19 +16,20 @@ RU = {'path': 'a.sh', 'line': 3, 'severity': 'high', 'title': 'Падает на
       'cause': 'В `a.sh:3` переменная без кавычек.', 'verify': 'Запустить с путём `a b`.'}
 COMMENT = '''**P1 · Стандарты: Падает на пробеле**
 
-## 🐛 Проблема
 Путь с пробелом режется. Ссылка считается битой.
 
-## 🔍 Причина
-В `a.sh:3` переменная без кавычек.
+**Исправление:** Взять путь в кавычки.
 
-## 🔧 Исправление
-Взять путь в кавычки.
+<details><summary>Причина и проверка</summary>
 
-## ✅ Проверка
-Запустить с путём `a b`.
+**Причина:** В `a.sh:3` переменная без кавычек.
 
-Основание: `a.sh:3`'''
+**Проверка:** Запустить с путём `a b`.
+
+**Основание:** `a.sh:3`
+
+</details>'''
+NO_SPEC = '⚠️ Задача для PR не найдена: спецификация не проверялась.'
 
 
 def report(status='complete', standards=None, spec=None):
@@ -135,41 +136,36 @@ class Decide(unittest.TestCase):
     def test_a_finding_without_cause_or_check_is_published_without_these_sections(self):
         bare = {k: v for k, v in RU.items() if k != 'cause'}
         body = mr.decide(report(standards=[dict(bare, verify=' ')]), 'h1')['payload']['comments'][0]['body']
-        self.assertEqual(re.findall('^## (.+)$', body, re.M), ['🐛 Проблема', '🔧 Исправление'])
+        self.assertEqual(re.findall(r'\*\*(\w+):\*\*', body), ['Исправление', 'Основание'])
+        plain = dict(bare, verify='', evidence=[])
+        self.assertNotIn('<details>', mr.decide(report(standards=[plain]), 'h1')['payload']['comments'][0]['body'])
 
-    def test_review_body_gives_the_verdict_its_reasons_and_what_was_not_checked(self):
+    def test_a_line_outside_the_diff_moves_to_the_nearest_diff_line_and_names_its_place(self):
+        lines = {'a.sh': [range(10, 17), range(40, 47)]}
+        far = [dict(RU, line=n) for n in (3, 12, 20, 38, 90)]
+        payload = mr.decide(report(standards=far), 'h1', lines=lines)['payload']
+        self.assertEqual([c['line'] for c in payload['comments']], [10, 12, 16, 40, 46])
+        self.assertTrue(payload['comments'][0]['body'].endswith('Место: `a.sh:3`'))
+        self.assertEqual(['Место:' in c['body'] for c in payload['comments']], [True, False, True, True, True])
+        self.assertNotIn('Падает', payload['body'])
+
+    def test_only_a_finding_in_a_file_outside_the_diff_goes_to_the_body(self):
+        found = [RU, dict(RU, path='other.sh', title='Чужой файл')]
+        payload = mr.decide(report(standards=found), 'h1', lines={'a.sh': [range(1, 9)]})['payload']
+        self.assertEqual([c['path'] for c in payload['comments']], ['a.sh'])
+        self.assertIn('Чужой файл', payload['body'])
+        self.assertIn('Место: `other.sh:3`', payload['body'])
+        self.assertNotIn('Падает на пробеле', payload['body'])
+
+    def test_review_body_is_the_count_without_retelling_the_findings(self):
         data = report(standards=[dict(RU, title=f'Мелочь {n}', severity='low') for n in range(3)] + [RU])
-        data['axes']['standards']['summary'] = 'Pass 1: длинный пересказ.\n\nPass 2: он же.'
-        data['axes']['standards']['coverage'] = {'passes': [{}, {'not_checked': ['Копии не сверялись с upstream.', 'Права не видны.']},
-                                                            {'not_checked': ['Те же копии другими словами.']}]}
-        self.assertEqual(mr.decide(data, 'h1')['payload']['body'], '''## 🧾 Что
-Замечаний: 4 (P1: 1, P3: 3). Merge заблокирован до исправления.
+        data['axes']['standards']['coverage'] = {'not_checked': ['Права не видны.']}
+        self.assertEqual(mr.decide(data, 'h1')['payload']['body'], f'Замечаний: 4 (P1: 1, P3: 3).\n\n{NO_SPEC}')
 
-## 🎯 Зачем
-Главное, что мешает merge:
-- P1 · Падает на пробеле
-- P3 · Мелочь 0
-- P3 · Мелочь 1
-
-## ✅ Проверка
-Diff прочитан по осям: Стандарты.
-
-Не проверено:
-- Код, сборка и тесты не запускались.
-- Копии не сверялись с upstream.
-- Права не видны.
-- Спецификация: задача для PR не найдена.''')
-
-    def test_approve_has_the_verdict_and_the_check_without_reasons(self):
-        spec = {'axis': 'spec', 'status': 'complete', 'summary': 'Всё есть.', 'findings': [], 'coverage': {'not_checked': 'не список'}}
-        self.assertEqual(mr.decide(report(spec=spec), 'h1')['payload']['body'], '''## 🧾 Что
-Замечаний нет.
-
-## ✅ Проверка
-Diff прочитан по осям: Стандарты, Спецификация.
-
-Не проверено:
-- Код, сборка и тесты не запускались.''')
+    def test_approve_is_one_line(self):
+        spec = {'axis': 'spec', 'status': 'complete', 'summary': 'Всё есть.', 'findings': []}
+        self.assertEqual(mr.decide(report(spec=spec), 'h1')['payload']['body'], 'Замечаний нет.')
+        self.assertEqual(mr.decide(report(), 'h1')['payload']['body'], f'Замечаний нет.\n\n{NO_SPEC}')
 
     def test_blocked_report_is_not_published(self):
         d = mr.decide(report(status='blocked'), 'h1')
@@ -193,6 +189,28 @@ Diff прочитан по осям: Стандарты, Спецификаци�
         d = mr.decide(report(standards=[en]), 'h1')
         self.assertEqual(d['outcome'], 'blocked')
         self.assertIn('русск', d['reason'])
+
+
+class DiffLines(unittest.TestCase):
+    def test_head_lines_of_each_hunk_with_context(self):
+        with tempfile.TemporaryDirectory() as d:
+            git = lambda *a: subprocess.run(['git', '-C', d, '-c', 'user.name=t', '-c', 'user.email=t@t', *a],
+                                            check=True, capture_output=True, text=True).stdout.strip()
+            git('init', '-q')
+            old = [f'line {n}\n' for n in range(1, 41)]
+            Path(d, 'файл с пробелом.txt').write_text(''.join(old))
+            Path(d, 'gone.txt').write_text('x\n')
+            git('add', '.')
+            git('commit', '-qm', 'one')
+            base = git('rev-parse', 'HEAD')
+            old[9], old[29] = 'ten\n', 'thirty\n'
+            Path(d, 'файл с пробелом.txt').write_text(''.join(old))
+            Path(d, 'gone.txt').unlink()
+            Path(d, 'new.txt').write_text('a\n')
+            git('add', '-A')
+            git('commit', '-qm', 'two')
+            self.assertEqual(mr.diff_lines(d, base, git('rev-parse', 'HEAD')),
+                             {'файл с пробелом.txt': [range(7, 14), range(27, 34)], 'new.txt': [range(1, 2)]})
 
 
 class Cli(unittest.TestCase):
@@ -244,6 +262,10 @@ class Previous(unittest.TestCase):
     def test_reads_the_title_from_a_comment_in_the_new_format(self):
         text = mr.previous_findings([dict(COMMENTS[0], body=COMMENT)], APP)
         self.assertEqual(text, '- `a.sh:3` — **P1 · Стандарты: Падает на пробеле**')
+
+    def test_names_the_real_place_of_a_comment_moved_to_a_diff_line(self):
+        text = mr.previous_findings([dict(COMMENTS[0], body=COMMENT + '\n\nМесто: `a.sh:90`')], APP)
+        self.assertEqual(text, '- `a.sh:90` — **P1 · Стандарты: Падает на пробеле**')
 
     def test_reply_pending_after_last_app_review(self):
         self.assertTrue(mr.reply_pending(COMMENTS, REVIEWS, APP, 'h1'))
